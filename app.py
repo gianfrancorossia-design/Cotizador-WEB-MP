@@ -129,7 +129,72 @@ def cargar_estructura_materiales():
 ESTRUCTURA_MATERIALES, PRECIOS_BASE_DB, DF_MATERIALES_RAW = cargar_estructura_materiales()
 
 
-# --- 4. GESTIÓN DEL ESTADO (SESSION STATE) ---
+# --- 4. FUNCIONES DE CLIENTES Y DESCUENTOS (ADMIN) ---
+def obtener_clientes_todos() -> list[dict]:
+    try:
+        res = supabase.table("clientes").select("*").order("razon_social").execute()
+        return res.data or []
+    except Exception as e:
+        st.error(f"Error al cargar clientes: {e}")
+        return []
+
+
+def construir_matriz_descuentos_cliente(cliente_rut: str) -> pd.DataFrame:
+    """Cruza todos los (material, formato) disponibles con los descuentos guardados del cliente."""
+    descuentos_actuales = {}
+    try:
+        res = (
+            supabase.table("descuentos_cliente")
+            .select("material, tipo_formato, descuento_porcentaje")
+            .eq("cliente_rut", cliente_rut)
+            .execute()
+        )
+        for row in res.data or []:
+            descuentos_actuales[(row["material"], row["tipo_formato"])] = float(
+                row.get("descuento_porcentaje") or 0.0
+            )
+    except Exception as e:
+        st.error(f"Error al consultar descuentos del cliente: {e}")
+
+    filas = []
+    for mat, info in ESTRUCTURA_MATERIALES.items():
+        for fmt in info["formatos"]:
+            precio_usd = float(PRECIOS_BASE_DB.get((mat, fmt), 0.0))
+            desc_pct = descuentos_actuales.get((mat, fmt), 0.0)
+            filas.append(
+                {
+                    "material": mat,
+                    "subcategoria_formato": fmt,
+                    "precio_base_usd": precio_usd,
+                    "descuento_porcentaje": desc_pct,
+                }
+            )
+
+    return pd.DataFrame(filas)
+
+
+def guardar_descuentos_cliente_lote(cliente_rut: str, df_editado: pd.DataFrame, df_original: pd.DataFrame) -> int:
+    """Guarda únicamente las filas cuyo descuento cambió."""
+    cambios = 0
+    for idx, row in df_editado.iterrows():
+        nuevo_desc = float(row["descuento_porcentaje"])
+        desc_orig = float(df_original.loc[idx, "descuento_porcentaje"])
+
+        if round(nuevo_desc, 4) != round(desc_orig, 4):
+            payload = {
+                "cliente_rut": cliente_rut,
+                "material": row["material"],
+                "tipo_formato": row["subcategoria_formato"],
+                "descuento_porcentaje": nuevo_desc,
+            }
+            supabase.table("descuentos_cliente").upsert(
+                payload, on_conflict="cliente_rut,material,tipo_formato"
+            ).execute()
+            cambios += 1
+    return cambios
+
+
+# --- 5. GESTIÓN DEL ESTADO (SESSION STATE) ---
 if "cliente_actual" not in st.session_state:
     st.session_state.cliente_actual = None
 if "cliente_en_bd" not in st.session_state:
@@ -156,7 +221,7 @@ def limpiar_texto_filtro(texto: str) -> str:
     return texto.replace(",", " ").strip()
 
 
-# --- 5. BARRA LATERAL (NAVEGACIÓN) ---
+# --- 6. BARRA LATERAL (NAVEGACIÓN) ---
 st.sidebar.title("📌 Menú Principal")
 opcion_menu = st.sidebar.radio("Selecciona una opción:", ["🧮 Cotizador", "🔑 Panel Administrador"])
 dolar = obtener_dolar_observado()
@@ -270,10 +335,8 @@ if opcion_menu == "🧮 Cotizador":
         formato_sel = col_m2.selectbox("Formato / Aditivo", formatos_disponibles)
         tipo_venta = col_m3.radio("Tipo de Venta", ["Dimensionado (Trozo)", "Completo (Barra/Plancha entera)"])
 
-        # Precio base oficial desde la BD (oculto para el vendedor) y dólar vigente desde Supabase
         precio_base_usd = float(PRECIOS_BASE_DB.get((material_sel, formato_sel), 12.0))
 
-        # Buscar descuento en BD
         res_desc = (
             supabase.table("descuentos_cliente")
             .select("*")
@@ -417,61 +480,179 @@ elif opcion_menu == "🔑 Panel Administrador":
                 else:
                     st.error("Contraseña incorrecta.")
     else:
-        st.sidebar.button("🔒 Cerrar Sesión Admin", on_click=lambda: st.session_state.update({"admin_autenticado": False}))
-
-        st.subheader("💵 Configuración Global del Dólar Observado")
-        col_d1, col_d2 = st.columns([2, 1])
-        nuevo_dolar = col_d1.number_input(
-            "Dólar Observado Actual ($ CLP)",
-            value=float(dolar),
-            min_value=1.0,
-            step=0.5,
-            format="%.2f",
+        st.sidebar.button(
+            "🔒 Cerrar Sesión Admin",
+            on_click=lambda: st.session_state.update({"admin_autenticado": False}),
         )
-        if col_d2.button("💾 Actualizar Dólar en BD", type="primary"):
-            if actualizar_dolar_observado(nuevo_dolar):
-                st.success(f"Dólar actualizado y guardado en Supabase a ${nuevo_dolar:,.2f} CLP")
-                st.rerun()
 
-        st.markdown("---")
+        tab_clientes, tab_precios, tab_dolar = st.tabs(
+            ["👥 Clientes y Descuentos", "🛠️ Precios Base Materiales", "💵 Dólar Observado"]
+        )
 
-        st.subheader("🛠️ Editar Precios Base por Material (USD / Kg)")
-        st.caption("Modifica los precios base kilo USD directamente en la tabla y presiona 'Guardar Cambios' para actualizar en Supabase.")
+        # --- TAB 1: GESTIÓN DE CLIENTES Y DESCUENTOS ---
+        with tab_clientes:
+            st.subheader("👥 Gestión de Clientes y Descuentos por Material / Subcategoría")
+            clientes = obtener_clientes_todos()
 
-        if not DF_MATERIALES_RAW.empty:
-            df_edit = DF_MATERIALES_RAW[["id", "material", "formato", "precio_base_usd"]].copy()
+            if not clientes:
+                st.info("No hay clientes registrados en la base de datos.")
+            else:
+                opciones_clientes = {
+                    f"{c.get('razon_social', 'Sin nombre')} — RUT: {c.get('rut', '')}": c
+                    for c in clientes
+                }
+                etiqueta_sel = st.selectbox("Selecciona un Cliente", list(opciones_clientes.keys()))
+                cli_sel = opciones_clientes[etiqueta_sel]
+                rut_sel = cli_sel["rut"]
 
-            edited_df = st.data_editor(
-                df_edit,
-                disabled=["id", "material", "formato"],
-                column_config={
-                    "id": "ID",
-                    "material": "Material",
-                    "formato": "Formato / Variante / Aditivo",
-                    "precio_base_usd": st.column_config.NumberColumn("Precio Base Kilo (USD)", format="$%.2f", min_value=0.0),
-                },
-                hide_index=True,
-                use_container_width=True,
+                st.markdown("#### 📋 Datos del Cliente")
+                with st.form("form_admin_editar_cliente"):
+                    c1, c2, c3 = st.columns(3)
+                    razon_social_ed = c1.text_input("Razón Social", value=cli_sel.get("razon_social", ""))
+                    atencion_ed = c2.text_input("Atención", value=cli_sel.get("atencion", ""))
+                    fono_ed = c3.text_input("Fono", value=cli_sel.get("fono", ""))
+                    direccion_ed = c1.text_input("Dirección", value=cli_sel.get("direccion", ""))
+                    correo_ed = c2.text_input("Correo", value=cli_sel.get("correo", ""))
+                    c3.text_input("RUT", value=rut_sel, disabled=True)
+
+                    if st.form_submit_button("💾 Guardar Datos del Cliente"):
+                        if all(x.strip() for x in [razon_social_ed, atencion_ed, fono_ed, direccion_ed, correo_ed]):
+                            try:
+                                supabase.table("clientes").update(
+                                    {
+                                        "razon_social": razon_social_ed.strip(),
+                                        "atencion": atencion_ed.strip(),
+                                        "fono": fono_ed.strip(),
+                                        "direccion": direccion_ed.strip(),
+                                        "correo": correo_ed.strip(),
+                                    }
+                                ).eq("rut", rut_sel).execute()
+                                st.success("✅ Datos del cliente actualizados.")
+                                st.rerun()
+                            except Exception as e:
+                                st.error(f"Error al actualizar cliente: {e}")
+                        else:
+                            st.error("Completa todos los campos del cliente.")
+
+                st.markdown("---")
+                st.markdown(f"#### 🏷️ Descuentos Configurados para **{cli_sel.get('razon_social', rut_sel)}**")
+                st.caption(
+                    "Visualiza el descuento por material y subcategoría (formato). Edita la columna **Descuento (%)** directamente y guarda."
+                )
+
+                df_descuentos_orig = construir_matriz_descuentos_cliente(rut_sel)
+
+                if df_descuentos_orig.empty:
+                    st.warning("No hay materiales cargados para mostrar descuentos.")
+                else:
+                    filtro_mat = st.selectbox(
+                        "Filtrar por Material",
+                        ["Todos"] + list(ESTRUCTURA_MATERIALES.keys()),
+                        key=f"filtro_mat_{rut_sel}",
+                    )
+
+                    if filtro_mat == "Todos":
+                        df_base_vista = df_descuentos_orig.copy()
+                    else:
+                        df_base_vista = df_descuentos_orig[
+                            df_descuentos_orig["material"] == filtro_mat
+                        ].copy()
+
+                    df_base_vista = df_base_vista.reset_index(drop=True)
+
+                    editados_desc = st.data_editor(
+                        df_base_vista,
+                        disabled=["material", "subcategoria_formato", "precio_base_usd"],
+                        column_config={
+                            "material": st.column_config.TextColumn("Material"),
+                            "subcategoria_formato": st.column_config.TextColumn("Subcategoría / Formato"),
+                            "precio_base_usd": st.column_config.NumberColumn(
+                                "Precio Base (USD/kg)", format="$%.2f"
+                            ),
+                            "descuento_porcentaje": st.column_config.NumberColumn(
+                                "Descuento (%)",
+                                min_value=0.0,
+                                max_value=100.0,
+                                step=0.5,
+                                format="%.1f%%",
+                            ),
+                        },
+                        hide_index=True,
+                        use_container_width=True,
+                        key=f"editor_desc_{rut_sel}_{filtro_mat}",
+                    )
+
+                    if st.button("💾 Guardar Descuentos del Cliente", type="primary"):
+                        try:
+                            n_cambios = guardar_descuentos_cliente_lote(
+                                rut_sel, editados_desc, df_base_vista
+                            )
+                            st.success(f"✅ Se guardaron {n_cambios} descuento(s) para {rut_sel}.")
+                            st.rerun()
+                        except Exception as e:
+                            st.error(f"Error al guardar descuentos: {e}")
+
+        # --- TAB 2: PRECIOS BASE POR MATERIAL ---
+        with tab_precios:
+            st.subheader("🛠️ Editar Precios Base por Material (USD / Kg)")
+            st.caption(
+                "Modifica los precios base kilo USD directamente en la tabla y presiona 'Guardar Cambios' para actualizar en Supabase."
             )
 
-            if st.button("💾 Guardar Cambios de Precios en Base de Datos", type="primary"):
-                try:
-                    cambios = 0
-                    for _, row in edited_df.iterrows():
-                        row_id = row["id"]
-                        nuevo_precio = float(row["precio_base_usd"])
-                        precio_orig = float(
-                            DF_MATERIALES_RAW.loc[DF_MATERIALES_RAW["id"] == row_id, "precio_base_usd"].values[0]
-                        )
+            if not DF_MATERIALES_RAW.empty:
+                df_edit = DF_MATERIALES_RAW[["id", "material", "formato", "precio_base_usd"]].copy()
 
-                        if nuevo_precio != precio_orig:
-                            supabase.table("materiales_precios").update({"precio_base_usd": nuevo_precio}).eq("id", row_id).execute()
-                            cambios += 1
+                edited_df = st.data_editor(
+                    df_edit,
+                    disabled=["id", "material", "formato"],
+                    column_config={
+                        "id": "ID",
+                        "material": "Material",
+                        "formato": "Formato / Variante / Aditivo",
+                        "precio_base_usd": st.column_config.NumberColumn(
+                            "Precio Base Kilo (USD)", format="$%.2f", min_value=0.0
+                        ),
+                    },
+                    hide_index=True,
+                    use_container_width=True,
+                )
 
-                    cargar_estructura_materiales.clear()
-                    st.success(f"✅ Se actualizaron {cambios} precio(s) correctamente.")
+                if st.button("💾 Guardar Cambios de Precios en Base de Datos", type="primary"):
+                    try:
+                        cambios = 0
+                        for _, row in edited_df.iterrows():
+                            row_id = row["id"]
+                            nuevo_precio = float(row["precio_base_usd"])
+                            precio_orig = float(
+                                DF_MATERIALES_RAW.loc[DF_MATERIALES_RAW["id"] == row_id, "precio_base_usd"].values[0]
+                            )
+
+                            if nuevo_precio != precio_orig:
+                                supabase.table("materiales_precios").update(
+                                    {"precio_base_usd": nuevo_precio}
+                                ).eq("id", row_id).execute()
+                                cambios += 1
+
+                        cargar_estructura_materiales.clear()
+                        st.success(f"✅ Se actualizaron {cambios} precio(s) correctamente.")
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"Error al guardar cambios: {e}")
+            else:
+                st.info("No hay datos de materiales registrados en la base de datos.")
+
+        # --- TAB 3: DÓLAR OBSERVADO ---
+        with tab_dolar:
+            st.subheader("💵 Configuración Global del Dólar Observado")
+            col_d1, col_d2 = st.columns([2, 1])
+            nuevo_dolar = col_d1.number_input(
+                "Dólar Observado Actual ($ CLP)",
+                value=float(dolar),
+                min_value=1.0,
+                step=0.5,
+                format="%.2f",
+            )
+            if col_d2.button("💾 Actualizar Dólar en BD", type="primary"):
+                if actualizar_dolar_observado(nuevo_dolar):
+                    st.success(f"Dólar actualizado y guardado en Supabase a ${nuevo_dolar:,.2f} CLP")
                     st.rerun()
-                except Exception as e:
-                    st.error(f"Error al guardar cambios: {e}")
-        else:
-            st.info("No hay datos de materiales registrados en la base de datos.")
