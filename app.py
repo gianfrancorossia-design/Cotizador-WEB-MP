@@ -153,7 +153,6 @@ def cerrar_sesion_cliente():
 
 
 def limpiar_texto_filtro(texto: str) -> str:
-    # Evita que comas o caracteres especiales rompan la expresión PostgREST .or_()
     return texto.replace(",", " ").strip()
 
 
@@ -360,7 +359,6 @@ if opcion_menu == "🧮 Cotizador":
                     "Descripción": descripcion_item,
                     "Cant.": 1,
                     "Descuento": f"{descuento_aplicado}%",
-                    "Dólar (CLP)": dolar,
                     "Neto (CLP)": subtotal_neto,
                     "IVA (CLP)": subtotal_neto * 0.19,
                     "Total (CLP)": subtotal_neto * 1.19,
@@ -378,7 +376,6 @@ if opcion_menu == "🧮 Cotizador":
             st.dataframe(
                 df_carrito.style.format(
                     {
-                        "Dólar (CLP)": "${:,.2f}",
                         "Neto (CLP)": "${:,.0f}",
                         "IVA (CLP)": "${:,.0f}",
                         "Total (CLP)": "${:,.0f}",
