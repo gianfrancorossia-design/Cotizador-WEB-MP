@@ -132,7 +132,7 @@ def cargar_estructura_materiales():
 ESTRUCTURA_MATERIALES, PRECIOS_BASE_DB, DF_MATERIALES_RAW = cargar_estructura_materiales()
 
 
-# --- 4. FUNCIONES DE CLIENTES Y DESCUENTOS (ADMIN) ---
+# --- 4. FUNCIONES DE CLIENTES, DESCUENTOS Y PRESUPUESTOS ---
 def obtener_clientes_todos() -> list[dict]:
     try:
         res = supabase.table("clientes").select("*").order("razon_social").execute()
@@ -197,6 +197,69 @@ def guardar_descuentos_cliente_lote(cliente_rut: str, df_editado: pd.DataFrame, 
     return cambios
 
 
+def guardar_presupuesto_cliente(
+    cliente_rut: str,
+    carrito: list[dict],
+    dolar_valor: float,
+    meta_doc: dict,
+) -> dict | None:
+    """Inserta la cotización en `presupuestos` asociada al RUT del cliente y devuelve el registro con `pres_nro`."""
+    total_neto = sum(float(item.get("Neto (CLP)", 0.0) or 0.0) for item in carrito)
+    total_iva = round(total_neto * 0.19, 2)
+    total_final = round(total_neto + total_iva, 2)
+
+    items_limpios = []
+    for item in carrito:
+        neto_item = float(item.get("Neto (CLP)", 0.0) or 0.0)
+        cant_item = float(item.get("Cant.", 1) or 1)
+        items_limpios.append(
+            {
+                "descripcion": str(item.get("Descripción", "")),
+                "cantidad": cant_item,
+                "descuento": str(item.get("Descuento", "0.0%")),
+                "neto_clp": round(neto_item, 2),
+                "iva_clp": round(neto_item * 0.19, 2),
+                "total_clp": round(neto_item * 1.19, 2),
+            }
+        )
+
+    payload = {
+        "cliente_rut": cliente_rut,
+        "dolar_observado": float(dolar_valor),
+        "fsc_nro": (meta_doc.get("fsc_nro") or "").strip() or None,
+        "comuna": (meta_doc.get("comuna") or "").strip() or None,
+        "giro": (meta_doc.get("giro") or "").strip() or None,
+        "ciudad": (meta_doc.get("ciudad") or "").strip() or None,
+        "rep_ventas": (meta_doc.get("rep_ventas") or "").strip() or None,
+        "observaciones": (meta_doc.get("observaciones") or "").strip() or None,
+        "total_neto": round(total_neto, 2),
+        "total_iva": total_iva,
+        "total_final": total_final,
+        "items": items_limpios,
+    }
+
+    res = supabase.table("presupuestos").insert(payload).execute()
+    if res.data:
+        return res.data[0]
+    return None
+
+
+def obtener_presupuestos_por_cliente(cliente_rut: str) -> list[dict]:
+    """Devuelve las cotizaciones guardadas para un RUT específico."""
+    try:
+        res = (
+            supabase.table("presupuestos")
+            .select("*")
+            .eq("cliente_rut", cliente_rut)
+            .order("pres_nro", desc=True)
+            .execute()
+        )
+        return res.data or []
+    except Exception as e:
+        st.error(f"Error al consultar cotizaciones del cliente {cliente_rut}: {e}")
+        return []
+
+
 # --- 5. EXPORTACIÓN COMERCIAL (FORMATO HTML IMPRIMIBLE / PDF) ---
 def _fmt_clp(valor: float) -> str:
     return f"${valor:,.0f}".replace(",", ".")
@@ -214,11 +277,11 @@ def generar_html_cotizacion(
     total_neto = 0.0
 
     for item in carrito:
-        cant = float(item.get("Cant.", 1) or 1)
-        neto_item = float(item.get("Neto (CLP)", 0.0) or 0.0)
+        cant = float(item.get("Cant.", item.get("cantidad", 1)) or 1)
+        neto_item = float(item.get("Neto (CLP)", item.get("neto_clp", 0.0)) or 0.0)
         total_neto += neto_item
         valor_unit = neto_item / cant if cant else neto_item
-        desc_txt = str(item.get("Descuento", "0.0%"))
+        desc_txt = str(item.get("Descuento", item.get("descuento", "0.0%")))
         desc_limpio = desc_txt.replace("%", "").strip()
         try:
             es_cero = float(desc_limpio) == 0.0
@@ -226,7 +289,8 @@ def generar_html_cotizacion(
             es_cero = False
 
         desc_sufijo = "" if es_cero else f" (Dscto. {esc(desc_txt)})"
-        desc_celda = f"{esc(item.get('Descripción', ''))}{desc_sufijo}"
+        desc_raw = item.get("Descripción", item.get("descripcion", ""))
+        desc_celda = f"{esc(desc_raw)}{desc_sufijo}"
 
         cant_fmt = f"{int(cant)}" if cant.is_integer() else f"{cant:g}"
         filas_html.append(
@@ -274,7 +338,7 @@ def generar_html_cotizacion(
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Cotización - Mecánica Plástica Limitada</title>
+  <title>Cotización N° {pres_nro} - Mecánica Plástica Limitada</title>
   <script src="https://cdn.tailwindcss.com"></script>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
   <style>
@@ -639,6 +703,79 @@ def generar_html_cotizacion(
 """
 
 
+def _render_tabla_historial_cliente(cliente_rut: str, prefijo_key: str):
+    """Muestra las cotizaciones guardadas en Supabase asociadas a `cliente_rut` y permite descargarlas."""
+    cotizaciones = obtener_presupuestos_por_cliente(cliente_rut)
+    if not cotizaciones:
+        st.caption("Aún no hay cotizaciones guardadas para este RUT.")
+        return
+
+    resumen_filas = []
+    for c in cotizaciones:
+        items_c = c.get("items") or []
+        resumen_filas.append(
+            {
+                "PRES Nº": c.get("pres_nro"),
+                "Fecha": c.get("fecha_emision", ""),
+                "Ítems": len(items_c),
+                "Dólar": float(c.get("dolar_observado") or 0.0),
+                "Neto (CLP)": float(c.get("total_neto") or 0.0),
+                "Total (CLP)": float(c.get("total_final") or 0.0),
+                "FSC Nº": c.get("fsc_nro") or "-",
+            }
+        )
+
+    df_hist = pd.DataFrame(resumen_filas)
+    st.dataframe(
+        df_hist.style.format(
+            {
+                "Dólar": "${:,.2f}",
+                "Neto (CLP)": "${:,.0f}",
+                "Total (CLP)": "${:,.0f}",
+            }
+        ),
+        use_container_width=True,
+        hide_index=True,
+    )
+
+    mapa_cot = {f"PRES Nº {c.get('pres_nro')} — {c.get('fecha_emision')} (${float(c.get('total_final') or 0):,.0f})": c for c in cotizaciones}
+    sel_label = st.selectbox("Reabrir / descargar cotización guardada", list(mapa_cot.keys()), key=f"{prefijo_key}_sel")
+    cot_sel = mapa_cot[sel_label]
+
+    cli_res = supabase.table("clientes").select("*").eq("rut", cliente_rut).limit(1).execute()
+    cli_data = cli_res.data[0] if cli_res.data else {"rut": cliente_rut, "razon_social": cliente_rut}
+
+    items_guardados = [
+        {
+            "Descripción": it.get("descripcion", ""),
+            "Cant.": it.get("cantidad", 1),
+            "Descuento": it.get("descuento", "0.0%"),
+            "Neto (CLP)": it.get("neto_clp", 0.0),
+        }
+        for it in (cot_sel.get("items") or [])
+    ]
+
+    meta_guardada = {
+        "pres_nro": cot_sel.get("pres_nro", ""),
+        "fsc_nro": cot_sel.get("fsc_nro", ""),
+        "fecha": str(cot_sel.get("fecha_emision", "")),
+        "comuna": cot_sel.get("comuna", ""),
+        "giro": cot_sel.get("giro", ""),
+        "ciudad": cot_sel.get("ciudad", ""),
+        "rep_ventas": cot_sel.get("rep_ventas", ""),
+        "observaciones": cot_sel.get("observaciones") or "Plazo de entrega por confirmar con la orden de compra",
+    }
+
+    html_guardado = generar_html_cotizacion(cliente=cli_data, carrito=items_guardados, meta_doc=meta_guardada)
+    st.download_button(
+        label=f"⬇️ Descargar PRES Nº {cot_sel.get('pres_nro')} (.html)",
+        data=html_guardado.encode("utf-8"),
+        file_name=f"cotizacion_{cliente_rut}_PRES_{cot_sel.get('pres_nro')}.html",
+        mime="text/html",
+        key=f"{prefijo_key}_dl_{cot_sel.get('pres_nro')}",
+    )
+
+
 # --- 6. GESTIÓN DEL ESTADO (SESSION STATE) ---
 if "cliente_actual" not in st.session_state:
     st.session_state.cliente_actual = None
@@ -650,6 +787,8 @@ if "admin_autenticado" not in st.session_state:
     st.session_state.admin_autenticado = False
 if "mostrar_vista_pdf" not in st.session_state:
     st.session_state.mostrar_vista_pdf = False
+if "presupuesto_emitido" not in st.session_state:
+    st.session_state.presupuesto_emitido = None
 
 
 def cliente_completo(cli):
@@ -662,6 +801,7 @@ def cerrar_sesion_cliente():
     st.session_state.cliente_en_bd = False
     st.session_state.carrito = []
     st.session_state.mostrar_vista_pdf = False
+    st.session_state.presupuesto_emitido = None
     st.rerun()
 
 
@@ -706,6 +846,7 @@ if opcion_menu == "🧮 Cotizador":
                     if len(res.data) == 1:
                         st.session_state.cliente_actual = res.data[0]
                         st.session_state.cliente_en_bd = True
+                        st.session_state.presupuesto_emitido = None
                         st.rerun()
                     else:
                         st.warning("Se encontraron múltiples clientes. Sé más específico (usa el RUT).")
@@ -875,6 +1016,7 @@ if opcion_menu == "🧮 Cotizador":
                     "Total (CLP)": subtotal_neto * 1.19,
                 }
             )
+            st.session_state.presupuesto_emitido = None
             st.rerun()
 
         # --- RESUMEN DE CARRITO ---
@@ -901,39 +1043,60 @@ if opcion_menu == "🧮 Cotizador":
 
             st.success(f"### Total Cotización: ${total_final:,.0f} CLP (Neto: ${total_neto:,.0f} + IVA)")
 
-            col_b1, col_b2, _ = st.columns([1.2, 1.5, 3])
+            st.markdown("#### 📋 Datos Adicionales del Documento")
+            m1, m2, m3 = st.columns(3)
+            fsc_nro = m1.text_input("FSC Nº", value="")
+            fecha_doc = m2.text_input("Fecha", value=datetime.now().strftime("%d-%m-%Y"))
+            comuna_doc = m3.text_input("Comuna", value="")
+
+            m4, m5, m6 = st.columns(3)
+            giro_doc = m4.text_input("Giro", value="")
+            ciudad_doc = m5.text_input("Ciudad", value="Santiago")
+            rep_ventas_doc = m6.text_input("Rep Ventas", value="")
+
+            obs_doc = st.text_input(
+                "Observaciones",
+                value="Plazo de entrega por confirmar con la orden de compra",
+            )
+
+            col_b1, col_b2, _ = st.columns([1.2, 1.8, 3])
             if col_b1.button("🗑️ Vaciar Carrito"):
                 st.session_state.carrito = []
                 st.session_state.mostrar_vista_pdf = False
+                st.session_state.presupuesto_emitido = None
                 st.rerun()
 
-            if col_b2.button("📄 Emitir Cotización / PDF", type="primary"):
-                st.session_state.mostrar_vista_pdf = not st.session_state.mostrar_vista_pdf
-
-            if st.session_state.mostrar_vista_pdf:
-                st.markdown("---")
-                st.subheader("📄 Datos Adicionales del Documento de Cotización")
-
-                with st.expander("Completar campos de encabezado y observaciones (opcional)", expanded=False):
-                    m1, m2, m3 = st.columns(3)
-                    pres_nro = m1.text_input("PRES Nº", value="")
-                    fsc_nro = m2.text_input("FSC Nº", value="")
-                    fecha_doc = m3.text_input("Fecha", value=datetime.now().strftime("%d-%m-%Y"))
-
-                    m4, m5, m6 = st.columns(3)
-                    comuna_doc = m4.text_input("Comuna", value="")
-                    giro_doc = m5.text_input("Giro", value="")
-                    ciudad_doc = m6.text_input("Ciudad", value="Santiago")
-
-                    m7, m8 = st.columns([1, 2])
-                    rep_ventas_doc = m7.text_input("Rep Ventas", value="")
-                    obs_doc = m8.text_input(
-                        "Observaciones",
-                        value="Plazo de entrega por confirmar con la orden de compra",
+            if col_b2.button("💾📄 Emitir y Guardar Cotización (PRES Nº)", type="primary"):
+                meta_guardar = {
+                    "fsc_nro": fsc_nro,
+                    "comuna": comuna_doc,
+                    "giro": giro_doc,
+                    "ciudad": ciudad_doc,
+                    "rep_ventas": rep_ventas_doc,
+                    "observaciones": obs_doc,
+                }
+                try:
+                    registro = guardar_presupuesto_cliente(
+                        cliente_rut=cli["rut"],
+                        carrito=st.session_state.carrito,
+                        dolar_valor=dolar,
+                        meta_doc=meta_guardar,
                     )
+                    if registro:
+                        st.session_state.presupuesto_emitido = registro
+                        st.session_state.mostrar_vista_pdf = True
+                        st.success(
+                            f"✅ Cotización guardada en el RUT **{cli['rut']}** con **PRES Nº {registro.get('pres_nro')}**."
+                        )
+                    else:
+                        st.error("No se pudo obtener el número correlativo al guardar la cotización.")
+                except Exception as e:
+                    st.error(f"Error al guardar la cotización en Supabase: {e}")
 
+            if st.session_state.mostrar_vista_pdf and st.session_state.presupuesto_emitido:
+                reg = st.session_state.presupuesto_emitido
                 meta_doc = {
-                    "pres_nro": pres_nro,
+                    "pres_nro": reg.get("pres_nro", ""),
                     "fsc_nro": fsc_nro,
                     "fecha": fecha_doc,
                     "comuna": comuna_doc,
@@ -949,7 +1112,7 @@ if opcion_menu == "🧮 Cotizador":
                     meta_doc=meta_doc,
                 )
 
-                nombre_archivo = f"cotizacion_{cli.get('rut', 'cliente')}_{datetime.now().strftime('%Y%m%d_%H%M')}.html"
+                nombre_archivo = f"cotizacion_{cli.get('rut', 'cliente')}_PRES_{reg.get('pres_nro')}.html"
                 st.download_button(
                     label="⬇️ Descargar Cotización HTML (abrir en navegador para guardar PDF)",
                     data=html_cotizacion.encode("utf-8"),
@@ -960,6 +1123,11 @@ if opcion_menu == "🧮 Cotizador":
                 components.html(html_cotizacion, height=1080, scrolling=True)
         else:
             st.write("El carrito está vacío.")
+
+        # --- HISTORIAL DE COTIZACIONES DEL CLIENTE ACTIVO ---
+        st.markdown("---")
+        st.subheader(f"🗂️ Cotizaciones Guardadas — RUT {cli['rut']}")
+        _render_tabla_historial_cliente(cli["rut"], prefijo_key="cotizador_hist")
 
 
 # =====================================================================
@@ -1093,6 +1261,10 @@ elif opcion_menu == "🔑 Panel Administrador":
                             st.rerun()
                         except Exception as e:
                             st.error(f"Error al guardar descuentos: {e}")
+
+                st.markdown("---")
+                st.markdown(f"#### 🗂️ Cotizaciones Guardadas para RUT **{rut_sel}**")
+                _render_tabla_historial_cliente(rut_sel, prefijo_key="admin_hist")
 
         # --- TAB 2: PRECIOS BASE POR MATERIAL ---
         with tab_precios:
