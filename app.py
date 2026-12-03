@@ -236,6 +236,7 @@ def guardar_presupuesto_cliente(
         "total_iva": total_iva,
         "total_final": total_final,
         "items": items_limpios,
+        "venta_concretada": None,
     }
 
     res = supabase.table("presupuestos").insert(payload).execute()
@@ -258,6 +259,29 @@ def obtener_presupuestos_por_cliente(cliente_rut: str) -> list[dict]:
     except Exception as e:
         st.error(f"Error al consultar cotizaciones del cliente {cliente_rut}: {e}")
         return []
+
+
+def actualizar_estado_venta(pres_nro: int, vendida: bool | None) -> bool:
+    """Actualiza en Supabase si el presupuesto se concretó en venta (True), no se concretó (False) o quedó pendiente (None)."""
+    try:
+        res = (
+            supabase.table("presupuestos")
+            .update({"venta_concretada": vendida})
+            .eq("pres_nro", pres_nro)
+            .execute()
+        )
+        return bool(res.data)
+    except Exception as e:
+        st.error(f"Error al actualizar estado de venta del PRES Nº {pres_nro}: {e}")
+        return False
+
+
+def _formatear_estado_venta(valor) -> str:
+    if valor is True:
+        return "✅ Sí"
+    if valor is False:
+        return "❌ No"
+    return "⏳ Pendiente"
 
 
 # --- 5. EXPORTACIÓN COMERCIAL (FORMATO HTML IMPRIMIBLE / PDF) ---
@@ -704,7 +728,7 @@ def generar_html_cotizacion(
 
 
 def _render_tabla_historial_cliente(cliente_rut: str, prefijo_key: str):
-    """Muestra las cotizaciones guardadas en Supabase asociadas a `cliente_rut` y permite descargarlas."""
+    """Muestra las cotizaciones guardadas para `cliente_rut`, permite marcar venta (✅/❌) y descargar HTML."""
     cotizaciones = obtener_presupuestos_por_cliente(cliente_rut)
     if not cotizaciones:
         st.caption("Aún no hay cotizaciones guardadas para este RUT.")
@@ -716,6 +740,7 @@ def _render_tabla_historial_cliente(cliente_rut: str, prefijo_key: str):
         resumen_filas.append(
             {
                 "PRES Nº": c.get("pres_nro"),
+                "Venta": _formatear_estado_venta(c.get("venta_concretada")),
                 "Fecha": c.get("fecha_emision", ""),
                 "Ítems": len(items_c),
                 "Dólar": float(c.get("dolar_observado") or 0.0),
@@ -738,9 +763,34 @@ def _render_tabla_historial_cliente(cliente_rut: str, prefijo_key: str):
         hide_index=True,
     )
 
-    mapa_cot = {f"PRES Nº {c.get('pres_nro')} — {c.get('fecha_emision')} (${float(c.get('total_final') or 0):,.0f})": c for c in cotizaciones}
-    sel_label = st.selectbox("Reabrir / descargar cotización guardada", list(mapa_cot.keys()), key=f"{prefijo_key}_sel")
+    mapa_cot = {
+        f"PRES Nº {c.get('pres_nro')} [{_formatear_estado_venta(c.get('venta_concretada'))}] — {c.get('fecha_emision')} (${float(c.get('total_final') or 0):,.0f})": c
+        for c in cotizaciones
+    }
+    sel_label = st.selectbox(
+        "Seleccionar cotización para confirmar venta o descargar",
+        list(mapa_cot.keys()),
+        key=f"{prefijo_key}_sel",
+    )
     cot_sel = mapa_cot[sel_label]
+    pres_nro_sel = int(cot_sel.get("pres_nro"))
+
+    col_v1, col_v2, col_v3, _ = st.columns([1.3, 1.3, 1.2, 2.2])
+
+    if col_v1.button("✅ Venta Realizada", key=f"{prefijo_key}_ok_{pres_nro_sel}", type="primary"):
+        if actualizar_estado_venta(pres_nro_sel, True):
+            st.toast(f"✅ PRES Nº {pres_nro_sel} marcado como venta realizada.")
+            st.rerun()
+
+    if col_v2.button("❌ No Concretada", key=f"{prefijo_key}_no_{pres_nro_sel}"):
+        if actualizar_estado_venta(pres_nro_sel, False):
+            st.toast(f"❌ PRES Nº {pres_nro_sel} marcado como no concretada.")
+            st.rerun()
+
+    if col_v3.button("⏳ Pendiente", key=f"{prefijo_key}_pend_{pres_nro_sel}"):
+        if actualizar_estado_venta(pres_nro_sel, None):
+            st.toast(f"⏳ PRES Nº {pres_nro_sel} devuelto a pendiente.")
+            st.rerun()
 
     cli_res = supabase.table("clientes").select("*").eq("rut", cliente_rut).limit(1).execute()
     cli_data = cli_res.data[0] if cli_res.data else {"rut": cliente_rut, "razon_social": cliente_rut}
@@ -756,7 +806,7 @@ def _render_tabla_historial_cliente(cliente_rut: str, prefijo_key: str):
     ]
 
     meta_guardada = {
-        "pres_nro": cot_sel.get("pres_nro", ""),
+        "pres_nro": pres_nro_sel,
         "fsc_nro": cot_sel.get("fsc_nro", ""),
         "fecha": str(cot_sel.get("fecha_emision", "")),
         "comuna": cot_sel.get("comuna", ""),
@@ -768,11 +818,11 @@ def _render_tabla_historial_cliente(cliente_rut: str, prefijo_key: str):
 
     html_guardado = generar_html_cotizacion(cliente=cli_data, carrito=items_guardados, meta_doc=meta_guardada)
     st.download_button(
-        label=f"⬇️ Descargar PRES Nº {cot_sel.get('pres_nro')} (.html)",
+        label=f"⬇️ Descargar PRES Nº {pres_nro_sel} (.html)",
         data=html_guardado.encode("utf-8"),
-        file_name=f"cotizacion_{cliente_rut}_PRES_{cot_sel.get('pres_nro')}.html",
+        file_name=f"cotizacion_{cliente_rut}_PRES_{pres_nro_sel}.html",
         mime="text/html",
-        key=f"{prefijo_key}_dl_{cot_sel.get('pres_nro')}",
+        key=f"{prefijo_key}_dl_{pres_nro_sel}",
     )
 
 
