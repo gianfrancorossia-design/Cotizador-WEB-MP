@@ -994,4 +994,495 @@ if opcion_menu == "🧮 Cotizador":
             .select("*")
             .eq("cliente_rut", cli["rut"])
             .eq("material", material_sel)
-            .eq
+            .eq("tipo_formato", formato_sel)
+            .execute()
+        )
+
+        descuento_guardado = float(res_desc.data[0]["descuento_porcentaje"]) if res_desc.data else 0.0
+        desc_id_guardado = res_desc.data[0]["id"] if res_desc.data else None
+
+        descuento_aplicado = st.number_input(
+            "Descuento a Aplicar (%)",
+            value=descuento_guardado,
+            min_value=0.0,
+            max_value=100.0,
+            key=f"desc_{cli['rut']}_{material_sel}_{formato_sel}",
+        )
+
+        densidad = ESTRUCTURA_MATERIALES[material_sel]["densidad"]
+        precio_kilo_clp = precio_base_usd * dolar * (1 - descuento_aplicado / 100.0)
+        factor_corte = 1.20 if tipo_venta == "Dimensionado (Trozo)" else 1.00
+
+        subtotal_neto = 0.0
+        descripcion_item = ""
+
+        st.write("### 📐 Dimensiones")
+        c1, c2, c3 = st.columns(3)
+
+        es_barra = "BARRA" in formato_sel.upper()
+
+        if es_barra:
+            diametro_mm = c1.number_input("Diámetro (mm)", min_value=5.0, value=60.0)
+            largo_cm = c2.number_input(
+                "Largo Requerido (cm)",
+                min_value=1.0,
+                value=100.0 if tipo_venta == "Completo (Barra/Plancha entera)" else 20.0,
+            )
+
+            kg_metro = ((diametro_mm * 1.035) ** 2) * (math.pi / 4.0) * densidad * 1000.0 / 1000000.0
+            valor_cm_lineal = ((kg_metro * precio_kilo_clp) / 100.0) * factor_corte
+            subtotal_neto = valor_cm_lineal * largo_cm
+            descripcion_item = f"{material_sel} {formato_sel} Ø{diametro_mm}mm x {largo_cm}cm ({tipo_venta})"
+            st.caption(f"Peso est. metro: {kg_metro:.2f} kg | Valor cm lineal: ${valor_cm_lineal:.1f}")
+
+        else:
+            espesor_mm = c1.number_input("Espesor (mm)", min_value=1.0, value=20.0)
+            ancho_cm = c2.number_input(
+                "Ancho Requerido (cm)",
+                min_value=1.0,
+                value=100.0 if tipo_venta == "Completo (Barra/Plancha entera)" else 30.0,
+            )
+            largo_cm = c3.number_input(
+                "Largo Requerido (cm)",
+                min_value=1.0,
+                value=300.0 if tipo_venta == "Completo (Barra/Plancha entera)" else 50.0,
+            )
+
+            kg_plancha_entera = (espesor_mm * 1.035) * 1000.0 * 3000.0 * densidad / 1000000.0
+            precio_cm2 = ((kg_plancha_entera * precio_kilo_clp) / (100.0 * 300.0)) * factor_corte
+            area_cm2 = ancho_cm * largo_cm
+            subtotal_neto = precio_cm2 * area_cm2
+            descripcion_item = f"{material_sel} {formato_sel} {espesor_mm}mm [{ancho_cm}cm x {largo_cm}cm] ({tipo_venta})"
+            st.caption(f"Área cotizada: {area_cm2:,.0f} cm² | Valor cm²: ${precio_cm2:.2f}")
+
+        if st.button("➕ Agregar al Carrito de Cotización", type="primary"):
+            if descuento_aplicado != descuento_guardado:
+                datos_desc = {
+                    "cliente_rut": cli["rut"],
+                    "material": material_sel,
+                    "tipo_formato": formato_sel,
+                    "descuento_porcentaje": descuento_aplicado,
+                }
+                if desc_id_guardado:
+                    supabase.table("descuentos_cliente").update(datos_desc).eq("id", desc_id_guardado).execute()
+                else:
+                    supabase.table("descuentos_cliente").insert(datos_desc).execute()
+                st.toast(f"✅ Descuento de {descuento_aplicado}% guardado para {material_sel} {formato_sel}")
+
+            st.session_state.carrito.append(
+                {
+                    "Descripción": descripcion_item,
+                    "Cant.": 1,
+                    "Descuento": f"{descuento_aplicado}%",
+                    "Neto (CLP)": subtotal_neto,
+                    "IVA (CLP)": subtotal_neto * 0.19,
+                    "Total (CLP)": subtotal_neto * 1.19,
+                }
+            )
+            st.session_state.presupuesto_emitido = None
+            st.rerun()
+
+        # --- RESUMEN DE CARRITO ---
+        st.markdown("---")
+        st.subheader("🛒 Resumen de Cotización Actual")
+
+        if len(st.session_state.carrito) > 0:
+            df_carrito = pd.DataFrame(st.session_state.carrito)
+
+            st.dataframe(
+                df_carrito.style.format(
+                    {
+                        "Neto (CLP)": "${:,.0f}",
+                        "IVA (CLP)": "${:,.0f}",
+                        "Total (CLP)": "${:,.0f}",
+                    }
+                ),
+                use_container_width=True,
+            )
+
+            total_neto = sum(item["Neto (CLP)"] for item in st.session_state.carrito)
+            total_iva = total_neto * 0.19
+            total_final = total_neto + total_iva
+
+            st.success(f"### Total Cotización: ${total_final:,.0f} CLP (Neto: ${total_neto:,.0f} + IVA)")
+
+            st.markdown("#### 📋 Datos Adicionales del Documento")
+            m1, m2, m3 = st.columns(3)
+            fsc_nro = m1.text_input("FSC Nº", value="")
+            fecha_doc = m2.text_input("Fecha", value=datetime.now().strftime("%d-%m-%Y"))
+            comuna_doc = m3.text_input("Comuna", value="")
+
+            m4, m5, m6 = st.columns(3)
+            giro_doc = m4.text_input("Giro", value="")
+            ciudad_doc = m5.text_input("Ciudad", value="Santiago")
+            rep_ventas_doc = m6.text_input("Rep Ventas", value="")
+
+            obs_doc = st.text_input(
+                "Observaciones",
+                value="Plazo de entrega por confirmar con la orden de compra",
+            )
+
+            col_b1, col_b2, _ = st.columns([1.2, 1.8, 3])
+            if col_b1.button("🗑️ Vaciar Carrito"):
+                st.session_state.carrito = []
+                st.session_state.mostrar_vista_pdf = False
+                st.session_state.presupuesto_emitido = None
+                st.rerun()
+
+            if col_b2.button("💾📄 Emitir y Guardar Cotización (PRES Nº)", type="primary"):
+                meta_guardar = {
+                    "fsc_nro": fsc_nro,
+                    "comuna": comuna_doc,
+                    "giro": giro_doc,
+                    "ciudad": ciudad_doc,
+                    "rep_ventas": rep_ventas_doc,
+                    "observaciones": obs_doc,
+                }
+                try:
+                    registro = guardar_presupuesto_cliente(
+                        cliente_rut=cli["rut"],
+                        carrito=st.session_state.carrito,
+                        dolar_valor=dolar,
+                        meta_doc=meta_guardar,
+                    )
+                    if registro:
+                        st.session_state.presupuesto_emitido = registro
+                        st.session_state.mostrar_vista_pdf = True
+                        st.success(
+                            f"✅ Cotización guardada en el RUT **{cli['rut']}** con **PRES Nº {registro.get('pres_nro')}**."
+                        )
+                    else:
+                        st.error("No se pudo obtener el número correlativo al guardar la cotización.")
+                except Exception as e:
+                    st.error(f"Error al guardar la cotización en Supabase: {e}")
+
+            if st.session_state.mostrar_vista_pdf and st.session_state.presupuesto_emitido:
+                reg = st.session_state.presupuesto_emitido
+                meta_doc = {
+                    "pres_nro": reg.get("pres_nro", ""),
+                    "fsc_nro": fsc_nro,
+                    "fecha": fecha_doc,
+                    "comuna": comuna_doc,
+                    "giro": giro_doc,
+                    "ciudad": ciudad_doc,
+                    "rep_ventas": rep_ventas_doc,
+                    "observaciones": obs_doc,
+                }
+
+                html_cotizacion = generar_html_cotizacion(
+                    cliente=cli,
+                    carrito=st.session_state.carrito,
+                    meta_doc=meta_doc,
+                )
+
+                nombre_archivo = f"cotizacion_{cli.get('rut', 'cliente')}_PRES_{reg.get('pres_nro')}.html"
+                st.download_button(
+                    label="⬇️ Descargar Cotización HTML (abrir en navegador para guardar PDF)",
+                    data=html_cotizacion.encode("utf-8"),
+                    file_name=nombre_archivo,
+                    mime="text/html",
+                )
+
+                components.html(html_cotizacion, height=1080, scrolling=True)
+        else:
+            st.write("El carrito está vacío.")
+
+        # --- HISTORIAL DE COTIZACIONES DEL CLIENTE ACTIVO ---
+        st.markdown("---")
+        st.subheader(f"🗂️ Cotizaciones Guardadas — RUT {cli['rut']}")
+        _render_tabla_historial_cliente(cli["rut"], prefijo_key="cotizador_hist")
+
+
+# =====================================================================
+# OPCIÓN 2: ESTADÍSTICA DE COTIZACIONES Y VENTAS
+# =====================================================================
+elif opcion_menu == "📊 Estadistica":
+    st.title("📊 Estadistica de Cotizaciones y Ventas")
+
+    presupuestos = obtener_todos_los_presupuestos()
+    clientes_lista = obtener_clientes_todos()
+    mapa_clientes = {c.get("rut", ""): c.get("razon_social", "Sin nombre") for c in clientes_lista}
+
+    if not presupuestos:
+        st.info("Aún no hay cotizaciones registradas en la base de datos para mostrar estadísticas.")
+    else:
+        total_cotizado = sum(float(p.get("total_final") or 0.0) for p in presupuestos)
+        ventas_ok = [p for p in presupuestos if p.get("venta_concretada") is True]
+        ventas_no = [p for p in presupuestos if p.get("venta_concretada") is False]
+        ventas_pend = [p for p in presupuestos if p.get("venta_concretada") is None]
+
+        monto_vendido = sum(float(p.get("total_final") or 0.0) for p in ventas_ok)
+        monto_no_concretado = sum(float(p.get("total_final") or 0.0) for p in ventas_no)
+        monto_pendiente = sum(float(p.get("total_final") or 0.0) for p in ventas_pend)
+
+        cerradas_total = len(ventas_ok) + len(ventas_no)
+        tasa_cierre = (len(ventas_ok) / cerradas_total * 100.0) if cerradas_total > 0 else 0.0
+
+        k1, k2, k3, k4 = st.columns(4)
+        k1.metric("Total Cotizado", f"${total_cotizado:,.0f}", f"{len(presupuestos)} cotizaciones")
+        k2.metric("Ventas Concretadas (✅)", f"${monto_vendido:,.0f}", f"{len(ventas_ok)} ventas")
+        k3.metric("No Concretadas (❌)", f"${monto_no_concretado:,.0f}", f"{len(ventas_no)} descartadas")
+        k4.metric("Pendientes (⏳) / Cierre", f"${monto_pendiente:,.0f}", f"Cierre: {tasa_cierre:.1f}%")
+
+        st.markdown("---")
+        col_f1, col_f2 = st.columns(2)
+        filtro_estado = col_f1.selectbox(
+            "Filtrar por Estado de Venta",
+            ["Todos", "✅ Sí", "❌ No", "⏳ Pendiente"],
+        )
+        filtro_cliente = col_f2.text_input("Filtrar por RUT o Razón Social", value="")
+
+        filas_stats = []
+        for p in presupuestos:
+            rut_p = p.get("cliente_rut", "")
+            nombre_p = mapa_clientes.get(rut_p, rut_p)
+            estado_txt = _formatear_estado_venta(p.get("venta_concretada"))
+            total_p = float(p.get("total_final") or 0.0)
+            neto_p = float(p.get("total_neto") or 0.0)
+
+            if filtro_estado != "Todos" and estado_txt != filtro_estado:
+                continue
+            if filtro_cliente.strip():
+                q = filtro_cliente.strip().lower()
+                if q not in rut_p.lower() and q not in nombre_p.lower():
+                    continue
+
+            filas_stats.append(
+                {
+                    "PRES Nº": p.get("pres_nro"),
+                    "RUT Cliente": rut_p,
+                    "Cliente": nombre_p,
+                    "Venta": estado_txt,
+                    "Fecha": str(p.get("fecha_emision", "")),
+                    "Neto (CLP)": neto_p,
+                    "Total (CLP)": total_p,
+                    "FSC Nº": p.get("fsc_nro") or "-",
+                }
+            )
+
+        df_stats = pd.DataFrame(filas_stats)
+
+        if df_stats.empty:
+            st.warning("No hay registros que coincidan con los filtros seleccionados.")
+        else:
+            st.subheader("📈 Monto por Estado de Venta")
+            resumen_estado = (
+                df_stats.groupby("Venta", as_index=False)["Total (CLP)"]
+                .sum()
+                .set_index("Venta")
+            )
+            st.bar_chart(resumen_estado)
+
+            st.subheader("📋 Detalle de Cotizaciones")
+            st.dataframe(
+                df_stats.style.format(
+                    {
+                        "Neto (CLP)": "${:,.0f}",
+                        "Total (CLP)": "${:,.0f}",
+                    }
+                ),
+                use_container_width=True,
+                hide_index=True,
+            )
+
+
+# =====================================================================
+# OPCIÓN 3: PANEL DE ADMINISTRADOR (EXCLUSIVO)
+# =====================================================================
+elif opcion_menu == "🔑 Panel Administrador":
+    st.title("🔑 Panel de Administración y Configuración")
+
+    if not st.session_state.admin_autenticado:
+        with st.form("form_login_admin"):
+            st.subheader("Ingreso con Credenciales de Administrador")
+            pass_input = st.text_input("Contraseña de Administrador", type="password")
+            if st.form_submit_button("Ingresar"):
+                if ADMIN_PASSWORD and pass_input == ADMIN_PASSWORD:
+                    st.session_state.admin_autenticado = True
+                    st.success("Acceso concedido.")
+                    st.rerun()
+                elif not ADMIN_PASSWORD:
+                    st.error("Configura ADMIN_PASSWORD en las variables de entorno antes de iniciar sesión.")
+                else:
+                    st.error("Contraseña incorrecta.")
+    else:
+        st.sidebar.button(
+            "🔒 Cerrar Sesión Admin",
+            on_click=lambda: st.session_state.update({"admin_autenticado": False}),
+        )
+
+        tab_clientes, tab_precios, tab_dolar = st.tabs(
+            ["👥 Clientes y Descuentos", "🛠️ Precios Base Materiales", "💵 Dólar Observado"]
+        )
+
+        # --- TAB 1: GESTIÓN DE CLIENTES Y DESCUENTOS ---
+        with tab_clientes:
+            st.subheader("👥 Gestión de Clientes y Descuentos por Material / Subcategoría")
+            clientes = obtener_clientes_todos()
+
+            if not clientes:
+                st.info("No hay clientes registrados en la base de datos.")
+            else:
+                opciones_clientes = {
+                    f"{c.get('razon_social', 'Sin nombre')} — RUT: {c.get('rut', '')}": c
+                    for c in clientes
+                }
+                etiqueta_sel = st.selectbox("Selecciona un Cliente", list(opciones_clientes.keys()))
+                cli_sel = opciones_clientes[etiqueta_sel]
+                rut_sel = cli_sel["rut"]
+
+                st.markdown("#### 📋 Datos del Cliente")
+                with st.form("form_admin_editar_cliente"):
+                    c1, c2, c3 = st.columns(3)
+                    razon_social_ed = c1.text_input("Razón Social", value=cli_sel.get("razon_social", ""))
+                    atencion_ed = c2.text_input("Atención", value=cli_sel.get("atencion", ""))
+                    fono_ed = c3.text_input("Fono", value=cli_sel.get("fono", ""))
+                    direccion_ed = c1.text_input("Dirección", value=cli_sel.get("direccion", ""))
+                    correo_ed = c2.text_input("Correo", value=cli_sel.get("correo", ""))
+                    c3.text_input("RUT", value=rut_sel, disabled=True)
+
+                    if st.form_submit_button("💾 Guardar Datos del Cliente"):
+                        if all(x.strip() for x in [razon_social_ed, atencion_ed, fono_ed, direccion_ed, correo_ed]):
+                            try:
+                                supabase.table("clientes").update(
+                                    {
+                                        "razon_social": razon_social_ed.strip(),
+                                        "atencion": atencion_ed.strip(),
+                                        "fono": fono_ed.strip(),
+                                        "direccion": direccion_ed.strip(),
+                                        "correo": correo_ed.strip(),
+                                    }
+                                ).eq("rut", rut_sel).execute()
+                                st.success("✅ Datos del cliente actualizados.")
+                                st.rerun()
+                            except Exception as e:
+                                st.error(f"Error al actualizar cliente: {e}")
+                        else:
+                            st.error("Completa todos los campos del cliente.")
+
+                st.markdown("---")
+                st.markdown(f"#### 🏷️ Descuentos Configurados para **{cli_sel.get('razon_social', rut_sel)}**")
+                st.caption(
+                    "Visualiza el descuento por material y subcategoría (formato). Edita la columna **Descuento (%)** directamente y guarda."
+                )
+
+                df_descuentos_orig = construir_matriz_descuentos_cliente(rut_sel)
+
+                if df_descuentos_orig.empty:
+                    st.warning("No hay materiales cargados para mostrar descuentos.")
+                else:
+                    filtro_mat = st.selectbox(
+                        "Filtrar por Material",
+                        ["Todos"] + list(ESTRUCTURA_MATERIALES.keys()),
+                        key=f"filtro_mat_{rut_sel}",
+                    )
+
+                    if filtro_mat == "Todos":
+                        df_base_vista = df_descuentos_orig.copy()
+                    else:
+                        df_base_vista = df_descuentos_orig[
+                            df_descuentos_orig["material"] == filtro_mat
+                        ].copy()
+
+                    df_base_vista = df_base_vista.reset_index(drop=True)
+
+                    editados_desc = st.data_editor(
+                        df_base_vista,
+                        disabled=["material", "subcategoria_formato", "precio_base_usd"],
+                        column_config={
+                            "material": st.column_config.TextColumn("Material"),
+                            "subcategoria_formato": st.column_config.TextColumn("Subcategoría / Formato"),
+                            "precio_base_usd": st.column_config.NumberColumn(
+                                "Precio Base (USD/kg)", format="$%.2f"
+                            ),
+                            "descuento_porcentaje": st.column_config.NumberColumn(
+                                "Descuento (%)",
+                                min_value=0.0,
+                                max_value=100.0,
+                                step=0.5,
+                                format="%.1f%%",
+                            ),
+                        },
+                        hide_index=True,
+                        use_container_width=True,
+                        key=f"editor_desc_{rut_sel}_{filtro_mat}",
+                    )
+
+                    if st.button("💾 Guardar Descuentos del Cliente", type="primary"):
+                        try:
+                            n_cambios = guardar_descuentos_cliente_lote(
+                                rut_sel, editados_desc, df_base_vista
+                            )
+                            st.success(f"✅ Se guardaron {n_cambios} descuento(s) para {rut_sel}.")
+                            st.rerun()
+                        except Exception as e:
+                            st.error(f"Error al guardar descuentos: {e}")
+
+                st.markdown("---")
+                st.markdown(f"#### 🗂️ Cotizaciones Guardadas para RUT **{rut_sel}**")
+                _render_tabla_historial_cliente(rut_sel, prefijo_key="admin_hist")
+
+        # --- TAB 2: PRECIOS BASE POR MATERIAL ---
+        with tab_precios:
+            st.subheader("🛠️ Editar Precios Base por Material (USD / Kg)")
+            st.caption(
+                "Modifica los precios base kilo USD directamente en la tabla y presiona 'Guardar Cambios' para actualizar en Supabase."
+            )
+
+            if not DF_MATERIALES_RAW.empty:
+                df_edit = DF_MATERIALES_RAW[["id", "material", "formato", "precio_base_usd"]].copy()
+
+                edited_df = st.data_editor(
+                    df_edit,
+                    disabled=["id", "material", "formato"],
+                    column_config={
+                        "id": "ID",
+                        "material": "Material",
+                        "formato": "Formato / Variante / Aditivo",
+                        "precio_base_usd": st.column_config.NumberColumn(
+                            "Precio Base Kilo (USD)", format="$%.2f", min_value=0.0
+                        ),
+                    },
+                    hide_index=True,
+                    use_container_width=True,
+                )
+
+                if st.button("💾 Guardar Cambios de Precios en Base de Datos", type="primary"):
+                    try:
+                        cambios = 0
+                        for _, row in edited_df.iterrows():
+                            row_id = row["id"]
+                            nuevo_precio = float(row["precio_base_usd"])
+                            precio_orig = float(
+                                DF_MATERIALES_RAW.loc[DF_MATERIALES_RAW["id"] == row_id, "precio_base_usd"].values[0]
+                            )
+
+                            if nuevo_precio != precio_orig:
+                                supabase.table("materiales_precios").update(
+                                    {"precio_base_usd": nuevo_precio}
+                                ).eq("id", row_id).execute()
+                                cambios += 1
+
+                        cargar_estructura_materiales.clear()
+                        st.success(f"✅ Se actualizaron {cambios} precio(s) correctamente.")
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"Error al guardar cambios: {e}")
+            else:
+                st.info("No hay datos de materiales registrados en la base de datos.")
+
+        # --- TAB 3: DÓLAR OBSERVADO ---
+        with tab_dolar:
+            st.subheader("💵 Configuración Global del Dólar Observado")
+            col_d1, col_d2 = st.columns([2, 1])
+            nuevo_dolar = col_d1.number_input(
+                "Dólar Observado Actual ($ CLP)",
+                value=float(dolar),
+                min_value=1.0,
+                step=0.5,
+                format="%.2f",
+            )
+            if col_d2.button("💾 Actualizar Dólar en BD", type="primary"):
+                if actualizar_dolar_observado(nuevo_dolar):
+                    st.success(f"Dólar actualizado y guardado en Supabase a ${nuevo_dolar:,.2f} CLP")
+                    st.rerun()
