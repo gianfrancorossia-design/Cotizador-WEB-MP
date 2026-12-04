@@ -211,7 +211,7 @@ def guardar_presupuesto_cliente(
     items_limpios = []
     for item in carrito:
         neto_item = float(item.get("Neto (CLP)", 0.0) or 0.0)
-        cant_item = float(item.get("Cant.", 1) or 1)
+        cant_item = int(item.get("Cant.", 1) or 1)
         items_limpios.append(
             {
                 "descripcion": str(item.get("Descripción", "")),
@@ -1001,7 +1001,9 @@ if opcion_menu == "🧮 Cotizador":
         descuento_guardado = float(res_desc.data[0]["descuento_porcentaje"]) if res_desc.data else 0.0
         desc_id_guardado = res_desc.data[0]["id"] if res_desc.data else None
 
-        descuento_aplicado = st.number_input(
+        col_desc, col_cant = st.columns([2, 1])
+
+        descuento_aplicado = col_desc.number_input(
             "Descuento a Aplicar (%)",
             value=descuento_guardado,
             min_value=0.0,
@@ -1009,11 +1011,19 @@ if opcion_menu == "🧮 Cotizador":
             key=f"desc_{cli['rut']}_{material_sel}_{formato_sel}",
         )
 
+        cantidad_item = col_cant.number_input(
+            "Cantidad",
+            value=1,
+            min_value=1,
+            step=1,
+            key=f"cant_{cli['rut']}_{material_sel}_{formato_sel}",
+        )
+
         densidad = ESTRUCTURA_MATERIALES[material_sel]["densidad"]
         precio_kilo_clp = precio_base_usd * dolar * (1 - descuento_aplicado / 100.0)
         factor_corte = 1.20 if tipo_venta == "Dimensionado (Trozo)" else 1.00
 
-        subtotal_neto = 0.0
+        subtotal_unitario_neto = 0.0
         descripcion_item = ""
 
         st.write("### 📐 Dimensiones")
@@ -1031,9 +1041,12 @@ if opcion_menu == "🧮 Cotizador":
 
             kg_metro = ((diametro_mm * 1.035) ** 2) * (math.pi / 4.0) * densidad * 1000.0 / 1000000.0
             valor_cm_lineal = ((kg_metro * precio_kilo_clp) / 100.0) * factor_corte
-            subtotal_neto = valor_cm_lineal * largo_cm
+            subtotal_unitario_neto = valor_cm_lineal * largo_cm
             descripcion_item = f"{material_sel} {formato_sel} Ø{diametro_mm}mm x {largo_cm}cm ({tipo_venta})"
-            st.caption(f"Peso est. metro: {kg_metro:.2f} kg | Valor cm lineal: ${valor_cm_lineal:.1f}")
+            st.caption(
+                f"Peso est. metro: {kg_metro:.2f} kg | Valor cm lineal: ${valor_cm_lineal:.1f} | "
+                f"Unitario neto: ${subtotal_unitario_neto:,.0f}"
+            )
 
         else:
             espesor_mm = c1.number_input("Espesor (mm)", min_value=1.0, value=20.0)
@@ -1051,9 +1064,14 @@ if opcion_menu == "🧮 Cotizador":
             kg_plancha_entera = (espesor_mm * 1.035) * 1000.0 * 3000.0 * densidad / 1000000.0
             precio_cm2 = ((kg_plancha_entera * precio_kilo_clp) / (100.0 * 300.0)) * factor_corte
             area_cm2 = ancho_cm * largo_cm
-            subtotal_neto = precio_cm2 * area_cm2
+            subtotal_unitario_neto = precio_cm2 * area_cm2
             descripcion_item = f"{material_sel} {formato_sel} {espesor_mm}mm [{ancho_cm}cm x {largo_cm}cm] ({tipo_venta})"
-            st.caption(f"Área cotizada: {area_cm2:,.0f} cm² | Valor cm²: ${precio_cm2:.2f}")
+            st.caption(
+                f"Área cotizada: {area_cm2:,.0f} cm² | Valor cm²: ${precio_cm2:.2f} | "
+                f"Unitario neto: ${subtotal_unitario_neto:,.0f}"
+            )
+
+        subtotal_neto = subtotal_unitario_neto * int(cantidad_item)
 
         if st.button("➕ Agregar al Carrito de Cotización", type="primary"):
             if descuento_aplicado != descuento_guardado:
@@ -1072,7 +1090,7 @@ if opcion_menu == "🧮 Cotizador":
             st.session_state.carrito.append(
                 {
                     "Descripción": descripcion_item,
-                    "Cant.": 1,
+                    "Cant.": int(cantidad_item),
                     "Descuento": f"{descuento_aplicado}%",
                     "Neto (CLP)": subtotal_neto,
                     "IVA (CLP)": subtotal_neto * 0.19,
