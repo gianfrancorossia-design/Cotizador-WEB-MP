@@ -738,7 +738,7 @@ def generar_html_cotizacion(
 
 
 def _render_tabla_historial_cliente(cliente_rut: str, prefijo_key: str):
-    """Muestra las cotizaciones guardadas para `cliente_rut`, permite marcar venta (✅/❌) y descargar HTML."""
+    """Muestra las cotizaciones guardadas para `cliente_rut`, permite marcar venta (✅/❌/⏳) y descargar HTML."""
     cotizaciones = obtener_presupuestos_por_cliente(cliente_rut)
     if not cotizaciones:
         st.caption("Aún no hay cotizaciones guardadas para este RUT.")
@@ -1239,7 +1239,7 @@ elif opcion_menu == "📊 Estadistica":
         k1, k2, k3, k4 = st.columns(4)
         k1.metric("Total Cotizado", f"${total_cotizado:,.0f}", f"{len(presupuestos)} cotizaciones")
         k2.metric("Ventas Concretadas (✅)", f"${monto_vendido:,.0f}", f"{len(ventas_ok)} ventas")
-        k3.metric("No Concretadas (❌)", f"${monto_no_concretado:,.0f}", f"{len(ventas_no)} descartadas")
+        k3.metric("Canceladas / No Concretadas (❌)", f"${monto_no_concretado:,.0f}", f"{len(ventas_no)} canceladas")
         k4.metric("Pendientes (⏳) / Cierre", f"${monto_pendiente:,.0f}", f"Cierre: {tasa_cierre:.1f}%")
 
         st.markdown("---")
@@ -1251,6 +1251,7 @@ elif opcion_menu == "📊 Estadistica":
         filtro_cliente = col_f2.text_input("Filtrar por RUT o Razón Social", value="")
 
         filas_stats = []
+        presupuestos_filtrados = []
         for p in presupuestos:
             rut_p = p.get("cliente_rut", "")
             nombre_p = mapa_clientes.get(rut_p, rut_p)
@@ -1265,6 +1266,7 @@ elif opcion_menu == "📊 Estadistica":
                 if q not in rut_p.lower() and q not in nombre_p.lower():
                     continue
 
+            presupuestos_filtrados.append(p)
             filas_stats.append(
                 {
                     "PRES Nº": p.get("pres_nro"),
@@ -1302,6 +1304,39 @@ elif opcion_menu == "📊 Estadistica":
                 use_container_width=True,
                 hide_index=True,
             )
+
+            st.markdown("#### 🎯 Confirmar / Cancelar / Dejar Pendiente Cotización")
+            mapa_pres_stats = {
+                f"PRES Nº {p.get('pres_nro')} [{_formatear_estado_venta(p.get('venta_concretada'))}] — "
+                f"{mapa_clientes.get(p.get('cliente_rut', ''), p.get('cliente_rut', ''))} "
+                f"(${float(p.get('total_final') or 0):,.0f})": p
+                for p in presupuestos_filtrados
+            }
+
+            sel_pres_label = st.selectbox(
+                "Selecciona una cotización",
+                list(mapa_pres_stats.keys()),
+                key="stats_sel_pres",
+            )
+            cot_stats_sel = mapa_pres_stats[sel_pres_label]
+            pres_nro_stats = int(cot_stats_sel.get("pres_nro"))
+
+            b_ok, b_no, b_pend, _ = st.columns([1, 1, 1, 3])
+
+            if b_ok.button("✅", key=f"stats_ok_{pres_nro_stats}", help="Confirmar venta realizada", type="primary"):
+                if actualizar_estado_venta(pres_nro_stats, True):
+                    st.toast(f"✅ PRES Nº {pres_nro_stats} confirmado como venta realizada.")
+                    st.rerun()
+
+            if b_no.button("❌", key=f"stats_no_{pres_nro_stats}", help="Cancelar / marcar como no concretada"):
+                if actualizar_estado_venta(pres_nro_stats, False):
+                    st.toast(f"❌ PRES Nº {pres_nro_stats} marcado como cancelado / no concretado.")
+                    st.rerun()
+
+            if b_pend.button("⏳", key=f"stats_pend_{pres_nro_stats}", help="Dejar como pendiente"):
+                if actualizar_estado_venta(pres_nro_stats, None):
+                    st.toast(f"⏳ PRES Nº {pres_nro_stats} dejado como pendiente.")
+                    st.rerun()
 
 
 # =====================================================================
