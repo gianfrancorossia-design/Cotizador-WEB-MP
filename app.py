@@ -1152,8 +1152,15 @@ if opcion_menu == "🧮 Cotizador":
         )
 
         densidad = ESTRUCTURA_MATERIALES[material_sel]["densidad"]
-        precio_kilo_clp = precio_base_usd * dolar * (1 - descuento_aplicado / 100.0)
+        precio_kilo_usd = precio_base_usd * (1 - descuento_aplicado / 100.0)
+        precio_kilo_clp = precio_kilo_usd * dolar
         factor_corte = 1.20 if tipo_venta == "Dimensionado (Trozo)" else 1.00
+
+        txt_precio_usd = (
+            f"Precio kg (c/dscto): ${precio_kilo_usd:,.2f} USD/kg"
+            if descuento_aplicado > 0
+            else f"Precio kg: ${precio_kilo_usd:,.2f} USD/kg"
+        )
 
         subtotal_unitario_neto = 0.0
         kg_unitario_item = 0.0
@@ -1183,7 +1190,8 @@ if opcion_menu == "🧮 Cotizador":
             descripcion_item = f"{material_sel} {formato_sel} {medidas_item} ({tipo_venta})"
             st.caption(
                 f"Peso est. metro: {kg_metro:.2f} kg | Peso unit.: {kg_unitario_item:.2f} kg | "
-                f"Valor cm lineal: ${valor_cm_lineal:.1f} | Unitario neto: ${subtotal_unitario_neto:,.0f}"
+                f"Valor cm lineal: ${valor_cm_lineal:.1f} | Unitario neto: ${subtotal_unitario_neto:,.0f} | "
+                f"{txt_precio_usd}"
             )
 
         else:
@@ -1209,7 +1217,8 @@ if opcion_menu == "🧮 Cotizador":
             descripcion_item = f"{material_sel} {formato_sel} {medidas_item} ({tipo_venta})"
             st.caption(
                 f"Área cotizada: {area_cm2:,.0f} cm² | Peso unit.: {kg_unitario_item:.2f} kg | "
-                f"Valor cm²: ${precio_cm2:.2f} | Unitario neto: ${subtotal_unitario_neto:,.0f}"
+                f"Valor cm²: ${precio_cm2:.2f} | Unitario neto: ${subtotal_unitario_neto:,.0f} | "
+                f"{txt_precio_usd}"
             )
 
         cant_int = int(cantidad_item)
