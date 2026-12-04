@@ -171,6 +171,18 @@ def extraer_medidas_desde_descripcion(descripcion: str) -> str:
     return "No especificada"
 
 
+def extraer_espesor_o_diametro(medidas: str, descripcion: str = "") -> str:
+    """Extrae el espesor (ej. '20.0mm') o diámetro (ej. 'Ø60.0mm') para filtrado."""
+    fuente = f"{medidas or ''} {descripcion or ''}"
+    m_diam = re.search(r"(Ø\s*\d+(?:\.\d+)?\s*mm)", fuente, flags=re.IGNORECASE)
+    if m_diam:
+        return m_diam.group(1).replace(" ", "")
+    m_esp = re.search(r"(\d+(?:\.\d+)?\s*mm)", fuente, flags=re.IGNORECASE)
+    if m_esp:
+        return m_esp.group(1).replace(" ", "")
+    return "No especificado"
+
+
 def estimar_kg_desde_item_antiguo(it: dict) -> float:
     """Estima kilos para ítems guardados antes de registrar `kg_totales`."""
     if it.get("kg_totales") is not None:
@@ -296,6 +308,9 @@ def guardar_presupuesto_cliente(
         fmt_val = str(item.get("Formato", "") or "")
         color_val = str(item.get("Color / Variante", "") or extraer_color_variante(fmt_val, desc_str))
         medidas_val = str(item.get("Medidas", "") or extraer_medidas_desde_descripcion(desc_str))
+        esp_diam_val = str(
+            item.get("Espesor / Diámetro", "") or extraer_espesor_o_diametro(medidas_val, desc_str)
+        )
 
         items_limpios.append(
             {
@@ -303,6 +318,7 @@ def guardar_presupuesto_cliente(
                 "material": mat_val,
                 "formato": fmt_val,
                 "color_o_variante": color_val,
+                "espesor_o_diametro": esp_diam_val,
                 "medidas": medidas_val,
                 "kg_unitarios": round(kg_unit, 3),
                 "kg_totales": round(kg_tot, 3),
@@ -1117,6 +1133,7 @@ if opcion_menu == "🧮 Cotizador":
         subtotal_unitario_neto = 0.0
         kg_unitario_item = 0.0
         medidas_item = ""
+        esp_diam_item = ""
         descripcion_item = ""
 
         st.write("### 📐 Dimensiones")
@@ -1136,7 +1153,8 @@ if opcion_menu == "🧮 Cotizador":
             kg_unitario_item = kg_metro * (largo_cm / 100.0)
             valor_cm_lineal = ((kg_metro * precio_kilo_clp) / 100.0) * factor_corte
             subtotal_unitario_neto = valor_cm_lineal * largo_cm
-            medidas_item = f"Ø{diametro_mm}mm x {largo_cm}cm"
+            esp_diam_item = f"Ø{diametro_mm}mm"
+            medidas_item = f"{esp_diam_item} x {largo_cm}cm"
             descripcion_item = f"{material_sel} {formato_sel} {medidas_item} ({tipo_venta})"
             st.caption(
                 f"Peso est. metro: {kg_metro:.2f} kg | Peso unit.: {kg_unitario_item:.2f} kg | "
@@ -1161,7 +1179,8 @@ if opcion_menu == "🧮 Cotizador":
             precio_cm2 = ((kg_plancha_entera * precio_kilo_clp) / (100.0 * 300.0)) * factor_corte
             area_cm2 = ancho_cm * largo_cm
             subtotal_unitario_neto = precio_cm2 * area_cm2
-            medidas_item = f"{espesor_mm}mm [{ancho_cm}cm x {largo_cm}cm]"
+            esp_diam_item = f"{espesor_mm}mm"
+            medidas_item = f"{esp_diam_item} [{ancho_cm}cm x {largo_cm}cm]"
             descripcion_item = f"{material_sel} {formato_sel} {medidas_item} ({tipo_venta})"
             st.caption(
                 f"Área cotizada: {area_cm2:,.0f} cm² | Peso unit.: {kg_unitario_item:.2f} kg | "
@@ -1193,6 +1212,7 @@ if opcion_menu == "🧮 Cotizador":
                     "Material": material_sel,
                     "Formato": formato_sel,
                     "Color / Variante": color_variante_item,
+                    "Espesor / Diámetro": esp_diam_item,
                     "Medidas": medidas_item,
                     "Cant.": cant_int,
                     "Kg Unit.": round(kg_unitario_item, 3),
@@ -1336,7 +1356,6 @@ elif opcion_menu == "📊 Estadistica":
     if not presupuestos:
         st.info("Aún no hay cotizaciones registradas en la base de datos para mostrar estadísticas.")
     else:
-        # Aplanar ítems para análisis por material, formato, color/variante y medidas
         filas_items = []
         for p in presupuestos:
             rut_p = p.get("cliente_rut", "")
@@ -1358,6 +1377,9 @@ elif opcion_menu == "📊 Estadistica":
                 fmt_it = str(it.get("formato", "") or "").strip() or "General"
                 color_it = str(it.get("color_o_variante", "") or "").strip() or extraer_color_variante(fmt_it, desc_it)
                 medidas_it = str(it.get("medidas", "") or "").strip() or extraer_medidas_desde_descripcion(desc_it)
+                esp_diam_it = str(it.get("espesor_o_diametro", "") or "").strip() or extraer_espesor_o_diametro(
+                    medidas_it, desc_it
+                )
                 cant_it = int(float(it.get("cantidad", 1) or 1))
                 kg_it = estimar_kg_desde_item_antiguo({**it, "material": mat_it})
                 neto_it = float(it.get("neto_clp", 0.0) or 0.0)
@@ -1373,6 +1395,7 @@ elif opcion_menu == "📊 Estadistica":
                         "Material": mat_it,
                         "Formato": fmt_it,
                         "Color / Variante": color_it,
+                        "Espesor / Diámetro": esp_diam_it,
                         "Medidas": medidas_it,
                         "Cantidad": cant_it,
                         "Kilos": kg_it,
@@ -1409,7 +1432,7 @@ elif opcion_menu == "📊 Estadistica":
         k5.metric("Tasa de Cierre", f"{tasa_cierre:.1f}%", f"{len(ventas_ok)}/{cerradas_total} cerradas")
 
         st.markdown("---")
-        col_f1, col_f2, col_f3, col_f4 = st.columns(4)
+        col_f1, col_f2, col_f3, col_f4, col_f5 = st.columns(5)
         filtro_estado = col_f1.selectbox(
             "Estado de Venta",
             ["Todos", "✅ Sí", "❌ No", "⏳ Pendiente"],
@@ -1427,10 +1450,27 @@ elif opcion_menu == "📊 Estadistica":
         )
         filtro_fmt_stats = col_f3.selectbox("Formato", opciones_fmt_stats)
 
+        df_dim_base = (
+            df_fmt_base if filtro_fmt_stats == "Todos" else df_fmt_base[df_fmt_base["Formato"] == filtro_fmt_stats]
+        )
         opciones_color_stats = ["Todos"] + (
-            sorted(df_fmt_base["Color / Variante"].unique().tolist()) if not df_fmt_base.empty else []
+            sorted(df_dim_base["Color / Variante"].unique().tolist()) if not df_dim_base.empty else []
         )
         filtro_color_stats = col_f4.selectbox("Color / Variante", opciones_color_stats)
+
+        # Etiqueta dinámica: Diámetro si es barra, Espesor si es plancha, o ambos si está en Todos
+        fmt_upper = filtro_fmt_stats.upper()
+        if "BARRA" in fmt_upper:
+            label_dim = "Diámetro"
+        elif filtro_fmt_stats != "Todos":
+            label_dim = "Espesor"
+        else:
+            label_dim = "Espesor / Diámetro"
+
+        opciones_esp_diam = ["Todos"] + (
+            sorted(df_dim_base["Espesor / Diámetro"].unique().tolist()) if not df_dim_base.empty else []
+        )
+        filtro_esp_diam = col_f5.selectbox(label_dim, opciones_esp_diam)
 
         filtro_cliente = st.text_input("Filtrar por RUT o Razón Social", value="")
 
@@ -1445,6 +1485,8 @@ elif opcion_menu == "📊 Estadistica":
                 df_items_filt = df_items_filt[df_items_filt["Formato"] == filtro_fmt_stats]
             if filtro_color_stats != "Todos":
                 df_items_filt = df_items_filt[df_items_filt["Color / Variante"] == filtro_color_stats]
+            if filtro_esp_diam != "Todos":
+                df_items_filt = df_items_filt[df_items_filt["Espesor / Diámetro"] == filtro_esp_diam]
             if filtro_cliente.strip():
                 q = filtro_cliente.strip().lower()
                 df_items_filt = df_items_filt[
@@ -1501,8 +1543,10 @@ elif opcion_menu == "📊 Estadistica":
                 )
 
             st.markdown("---")
-            st.subheader("🎨 Estadística por Material, Colores / Variantes y Medidas")
-            t_mat, t_col, t_med = st.tabs(["🧪 Por Material", "🎨 Por Color / Variante", "📏 Por Medidas"])
+            st.subheader("🎨 Estadística por Material, Colores / Variantes, Espesor / Diámetro y Medidas")
+            t_mat, t_col, t_esp, t_med = st.tabs(
+                ["🧪 Por Material", "🎨 Por Color / Variante", "📐 Por Espesor / Diámetro", "📏 Por Medidas Completas"]
+            )
 
             with t_mat:
                 df_por_mat = (
@@ -1532,6 +1576,23 @@ elif opcion_menu == "📊 Estadistica":
                 )
                 st.dataframe(
                     df_por_col.style.format({"Kilos": "{:,.2f} kg", "Total_CLP": "${:,.0f}"}),
+                    use_container_width=True,
+                    hide_index=True,
+                )
+
+            with t_esp:
+                df_por_esp = (
+                    df_items_filt.groupby(["Material", "Formato", "Espesor / Diámetro"], as_index=False)
+                    .agg(
+                        Veces_Cotizada=("PRES Nº", "count"),
+                        Unidades=("Cantidad", "sum"),
+                        Kilos=("Kilos", "sum"),
+                        Total_CLP=("Total (CLP)", "sum"),
+                    )
+                    .sort_values("Kilos", ascending=False)
+                )
+                st.dataframe(
+                    df_por_esp.style.format({"Kilos": "{:,.2f} kg", "Total_CLP": "${:,.0f}"}),
                     use_container_width=True,
                     hide_index=True,
                 )
@@ -1566,6 +1627,7 @@ elif opcion_menu == "📊 Estadistica":
                         "Material",
                         "Formato",
                         "Color / Variante",
+                        "Espesor / Diámetro",
                         "Medidas",
                         "Cantidad",
                         "Kilos",
