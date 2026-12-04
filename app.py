@@ -2,6 +2,7 @@ from datetime import datetime
 import html
 import math
 import os
+import re
 import pandas as pd
 import streamlit as st
 import streamlit.components.v1 as components
@@ -132,6 +133,82 @@ def cargar_estructura_materiales():
 ESTRUCTURA_MATERIALES, PRECIOS_BASE_DB, DF_MATERIALES_RAW = cargar_estructura_materiales()
 
 
+def extraer_color_variante(formato: str, descripcion: str = "") -> str:
+    """Extrae un color o variante legible a partir del formato o descripción."""
+    fuente = f"{formato or ''} {descripcion or ''}".upper()
+    colores_conocidos = [
+        "NEGRO",
+        "BLANCO",
+        "ROJO",
+        "AZUL",
+        "VERDE",
+        "AMARILLO",
+        "GRIS",
+        "NARANJA",
+        "CELESTE",
+        "CAFÉ",
+        "CAFE",
+        "NATURAL",
+        "COLOR",
+    ]
+    for c in colores_conocidos:
+        if re.search(rf"\b{re.escape(c)}\b", fuente):
+            return c.title()
+    fmt_limpio = (formato or "").strip()
+    return fmt_limpio if fmt_limpio else "Estándar"
+
+
+def extraer_medidas_desde_descripcion(descripcion: str) -> str:
+    """Extrae la sección de medidas desde la descripción si no viene explícita."""
+    if not descripcion:
+        return "No especificada"
+    m_plancha = re.search(r"(\d+(?:\.\d+)?mm\s*\[[^\]]+\])", descripcion)
+    if m_plancha:
+        return m_plancha.group(1).strip()
+    m_barra = re.search(r"(Ø\d+(?:\.\d+)?mm\s*x\s*\d+(?:\.\d+)?cm)", descripcion)
+    if m_barra:
+        return m_barra.group(1).strip()
+    return "No especificada"
+
+
+def estimar_kg_desde_item_antiguo(it: dict) -> float:
+    """Estima kilos para ítems guardados antes de registrar `kg_totales`."""
+    if it.get("kg_totales") is not None:
+        try:
+            return float(it["kg_totales"])
+        except (TypeError, ValueError):
+            pass
+
+    cant = float(it.get("cantidad", 1) or 1)
+    desc = str(it.get("descripcion", ""))
+    mat = str(it.get("material", "")).upper()
+    if not mat:
+        for m in DENSIDADES_MATERIALES:
+            if re.search(rf"\b{re.escape(m)}\b", desc.upper()):
+                mat = m
+                break
+    densidad = DENSIDADES_MATERIALES.get(mat, 1.0)
+
+    m_barra = re.search(r"Ø(\d+(?:\.\d+)?)mm\s*x\s*(\d+(?:\.\d+)?)cm", desc)
+    if m_barra:
+        diam = float(m_barra.group(1))
+        largo_cm = float(m_barra.group(2))
+        kg_metro = ((diam * 1.035) ** 2) * (math.pi / 4.0) * densidad * 1000.0 / 1000000.0
+        return round(kg_metro * (largo_cm / 100.0) * cant, 3)
+
+    m_plancha = re.search(
+        r"(\d+(?:\.\d+)?)mm\s*\[(\d+(?:\.\d+)?)cm\s*x\s*(\d+(?:\.\d+)?)cm\]", desc
+    )
+    if m_plancha:
+        esp = float(m_plancha.group(1))
+        ancho_cm = float(m_plancha.group(2))
+        largo_cm = float(m_plancha.group(3))
+        kg_item = (esp * 1.035) * (ancho_cm * 10.0) * (largo_cm * 10.0) * densidad / 1000000.0
+        return round(kg_item * cant, 3)
+
+    return 0.0
+
+
 # --- 4. FUNCIONES DE CLIENTES, DESCUENTOS Y PRESUPUESTOS ---
 def obtener_clientes_todos() -> list[dict]:
     try:
@@ -212,9 +289,23 @@ def guardar_presupuesto_cliente(
     for item in carrito:
         neto_item = float(item.get("Neto (CLP)", 0.0) or 0.0)
         cant_item = int(item.get("Cant.", 1) or 1)
+        kg_unit = float(item.get("Kg Unit.", 0.0) or 0.0)
+        kg_tot = float(item.get("Kg Totales", round(kg_unit * cant_item, 3)) or 0.0)
+        desc_str = str(item.get("Descripción", ""))
+        mat_val = str(item.get("Material", "") or "")
+        fmt_val = str(item.get("Formato", "") or "")
+        color_val = str(item.get("Color / Variante", "") or extraer_color_variante(fmt_val, desc_str))
+        medidas_val = str(item.get("Medidas", "") or extraer_medidas_desde_descripcion(desc_str))
+
         items_limpios.append(
             {
-                "descripcion": str(item.get("Descripción", "")),
+                "descripcion": desc_str,
+                "material": mat_val,
+                "formato": fmt_val,
+                "color_o_variante": color_val,
+                "medidas": medidas_val,
+                "kg_unitarios": round(kg_unit, 3),
+                "kg_totales": round(kg_tot, 3),
                 "cantidad": cant_item,
                 "descuento": str(item.get("Descuento", "0.0%")),
                 "neto_clp": round(neto_item, 2),
@@ -1024,6 +1115,8 @@ if opcion_menu == "🧮 Cotizador":
         factor_corte = 1.20 if tipo_venta == "Dimensionado (Trozo)" else 1.00
 
         subtotal_unitario_neto = 0.0
+        kg_unitario_item = 0.0
+        medidas_item = ""
         descripcion_item = ""
 
         st.write("### 📐 Dimensiones")
@@ -1040,12 +1133,14 @@ if opcion_menu == "🧮 Cotizador":
             )
 
             kg_metro = ((diametro_mm * 1.035) ** 2) * (math.pi / 4.0) * densidad * 1000.0 / 1000000.0
+            kg_unitario_item = kg_metro * (largo_cm / 100.0)
             valor_cm_lineal = ((kg_metro * precio_kilo_clp) / 100.0) * factor_corte
             subtotal_unitario_neto = valor_cm_lineal * largo_cm
-            descripcion_item = f"{material_sel} {formato_sel} Ø{diametro_mm}mm x {largo_cm}cm ({tipo_venta})"
+            medidas_item = f"Ø{diametro_mm}mm x {largo_cm}cm"
+            descripcion_item = f"{material_sel} {formato_sel} {medidas_item} ({tipo_venta})"
             st.caption(
-                f"Peso est. metro: {kg_metro:.2f} kg | Valor cm lineal: ${valor_cm_lineal:.1f} | "
-                f"Unitario neto: ${subtotal_unitario_neto:,.0f}"
+                f"Peso est. metro: {kg_metro:.2f} kg | Peso unit.: {kg_unitario_item:.2f} kg | "
+                f"Valor cm lineal: ${valor_cm_lineal:.1f} | Unitario neto: ${subtotal_unitario_neto:,.0f}"
             )
 
         else:
@@ -1062,16 +1157,21 @@ if opcion_menu == "🧮 Cotizador":
             )
 
             kg_plancha_entera = (espesor_mm * 1.035) * 1000.0 * 3000.0 * densidad / 1000000.0
+            kg_unitario_item = (espesor_mm * 1.035) * (ancho_cm * 10.0) * (largo_cm * 10.0) * densidad / 1000000.0
             precio_cm2 = ((kg_plancha_entera * precio_kilo_clp) / (100.0 * 300.0)) * factor_corte
             area_cm2 = ancho_cm * largo_cm
             subtotal_unitario_neto = precio_cm2 * area_cm2
-            descripcion_item = f"{material_sel} {formato_sel} {espesor_mm}mm [{ancho_cm}cm x {largo_cm}cm] ({tipo_venta})"
+            medidas_item = f"{espesor_mm}mm [{ancho_cm}cm x {largo_cm}cm]"
+            descripcion_item = f"{material_sel} {formato_sel} {medidas_item} ({tipo_venta})"
             st.caption(
-                f"Área cotizada: {area_cm2:,.0f} cm² | Valor cm²: ${precio_cm2:.2f} | "
-                f"Unitario neto: ${subtotal_unitario_neto:,.0f}"
+                f"Área cotizada: {area_cm2:,.0f} cm² | Peso unit.: {kg_unitario_item:.2f} kg | "
+                f"Valor cm²: ${precio_cm2:.2f} | Unitario neto: ${subtotal_unitario_neto:,.0f}"
             )
 
-        subtotal_neto = subtotal_unitario_neto * int(cantidad_item)
+        cant_int = int(cantidad_item)
+        kg_totales_item = round(kg_unitario_item * cant_int, 3)
+        subtotal_neto = subtotal_unitario_neto * cant_int
+        color_variante_item = extraer_color_variante(formato_sel, descripcion_item)
 
         if st.button("➕ Agregar al Carrito de Cotización", type="primary"):
             if descuento_aplicado != descuento_guardado:
@@ -1090,7 +1190,13 @@ if opcion_menu == "🧮 Cotizador":
             st.session_state.carrito.append(
                 {
                     "Descripción": descripcion_item,
-                    "Cant.": int(cantidad_item),
+                    "Material": material_sel,
+                    "Formato": formato_sel,
+                    "Color / Variante": color_variante_item,
+                    "Medidas": medidas_item,
+                    "Cant.": cant_int,
+                    "Kg Unit.": round(kg_unitario_item, 3),
+                    "Kg Totales": kg_totales_item,
                     "Descuento": f"{descuento_aplicado}%",
                     "Neto (CLP)": subtotal_neto,
                     "IVA (CLP)": subtotal_neto * 0.19,
@@ -1110,6 +1216,8 @@ if opcion_menu == "🧮 Cotizador":
             st.dataframe(
                 df_carrito.style.format(
                     {
+                        "Kg Unit.": "{:,.2f} kg",
+                        "Kg Totales": "{:,.2f} kg",
                         "Neto (CLP)": "${:,.0f}",
                         "IVA (CLP)": "${:,.0f}",
                         "Total (CLP)": "${:,.0f}",
@@ -1121,8 +1229,12 @@ if opcion_menu == "🧮 Cotizador":
             total_neto = sum(item["Neto (CLP)"] for item in st.session_state.carrito)
             total_iva = total_neto * 0.19
             total_final = total_neto + total_iva
+            total_kg_carrito = sum(float(item.get("Kg Totales", 0.0) or 0.0) for item in st.session_state.carrito)
 
-            st.success(f"### Total Cotización: ${total_final:,.0f} CLP (Neto: ${total_neto:,.0f} + IVA)")
+            st.success(
+                f"### Total Cotización: ${total_final:,.0f} CLP (Neto: ${total_neto:,.0f} + IVA) | "
+                f"Peso Total: {total_kg_carrito:,.2f} kg"
+            )
 
             st.markdown("#### 📋 Datos Adicionales del Documento")
             m1, m2, m3 = st.columns(3)
@@ -1212,10 +1324,10 @@ if opcion_menu == "🧮 Cotizador":
 
 
 # =====================================================================
-# OPCIÓN 2: ESTADÍSTICA DE COTIZACIONES Y VENTAS
+# OPCIÓN 2: ESTADÍSTICA DE COTIZACIONES, VENTAS, KILOS Y MEDIDAS
 # =====================================================================
 elif opcion_menu == "📊 Estadistica":
-    st.title("📊 Estadistica de Cotizaciones y Ventas")
+    st.title("📊 Estadistica de Cotizaciones, Ventas, Kilos y Medidas")
 
     presupuestos = obtener_todos_los_presupuestos()
     clientes_lista = obtener_clientes_todos()
@@ -1224,6 +1336,59 @@ elif opcion_menu == "📊 Estadistica":
     if not presupuestos:
         st.info("Aún no hay cotizaciones registradas en la base de datos para mostrar estadísticas.")
     else:
+        # Aplanar ítems para análisis por material, formato, color/variante y medidas
+        filas_items = []
+        for p in presupuestos:
+            rut_p = p.get("cliente_rut", "")
+            nombre_p = mapa_clientes.get(rut_p, rut_p)
+            estado_txt = _formatear_estado_venta(p.get("venta_concretada"))
+            fecha_p = str(p.get("fecha_emision", ""))
+            pres_nro_p = p.get("pres_nro")
+
+            for it in (p.get("items") or []):
+                desc_it = str(it.get("descripcion", ""))
+                mat_it = str(it.get("material", "") or "").strip()
+                if not mat_it:
+                    mat_it = "Otro / Sin especificar"
+                    for m in DENSIDADES_MATERIALES:
+                        if re.search(rf"\b{re.escape(m)}\b", desc_it.upper()):
+                            mat_it = m
+                            break
+
+                fmt_it = str(it.get("formato", "") or "").strip() or "General"
+                color_it = str(it.get("color_o_variante", "") or "").strip() or extraer_color_variante(fmt_it, desc_it)
+                medidas_it = str(it.get("medidas", "") or "").strip() or extraer_medidas_desde_descripcion(desc_it)
+                cant_it = int(float(it.get("cantidad", 1) or 1))
+                kg_it = estimar_kg_desde_item_antiguo({**it, "material": mat_it})
+                neto_it = float(it.get("neto_clp", 0.0) or 0.0)
+                total_it = float(it.get("total_clp", neto_it * 1.19) or 0.0)
+
+                filas_items.append(
+                    {
+                        "PRES Nº": pres_nro_p,
+                        "Fecha": fecha_p,
+                        "RUT": rut_p,
+                        "Cliente": nombre_p,
+                        "Venta": estado_txt,
+                        "Material": mat_it,
+                        "Formato": fmt_it,
+                        "Color / Variante": color_it,
+                        "Medidas": medidas_it,
+                        "Cantidad": cant_it,
+                        "Kilos": kg_it,
+                        "Neto (CLP)": neto_it,
+                        "Total (CLP)": total_it,
+                    }
+                )
+
+        df_items_all = pd.DataFrame(filas_items)
+        total_kg_global = float(df_items_all["Kilos"].sum()) if not df_items_all.empty else 0.0
+        kg_vendidos_global = (
+            float(df_items_all[df_items_all["Venta"] == "✅ Sí"]["Kilos"].sum())
+            if not df_items_all.empty
+            else 0.0
+        )
+
         total_cotizado = sum(float(p.get("total_final") or 0.0) for p in presupuestos)
         ventas_ok = [p for p in presupuestos if p.get("venta_concretada") is True]
         ventas_no = [p for p in presupuestos if p.get("venta_concretada") is False]
@@ -1236,68 +1401,179 @@ elif opcion_menu == "📊 Estadistica":
         cerradas_total = len(ventas_ok) + len(ventas_no)
         tasa_cierre = (len(ventas_ok) / cerradas_total * 100.0) if cerradas_total > 0 else 0.0
 
-        k1, k2, k3, k4 = st.columns(4)
+        k1, k2, k3, k4, k5 = st.columns(5)
         k1.metric("Total Cotizado", f"${total_cotizado:,.0f}", f"{len(presupuestos)} cotizaciones")
         k2.metric("Ventas Concretadas (✅)", f"${monto_vendido:,.0f}", f"{len(ventas_ok)} ventas")
-        k3.metric("Canceladas / No Concretadas (❌)", f"${monto_no_concretado:,.0f}", f"{len(ventas_no)} canceladas")
-        k4.metric("Pendientes (⏳) / Cierre", f"${monto_pendiente:,.0f}", f"Cierre: {tasa_cierre:.1f}%")
+        k3.metric("Canceladas (❌) / Pend. (⏳)", f"${monto_no_concretado:,.0f}", f"Pend: ${monto_pendiente:,.0f}")
+        k4.metric("Total Kilos Cotizados", f"{total_kg_global:,.2f} kg", f"Vendidos: {kg_vendidos_global:,.2f} kg")
+        k5.metric("Tasa de Cierre", f"{tasa_cierre:.1f}%", f"{len(ventas_ok)}/{cerradas_total} cerradas")
 
         st.markdown("---")
-        col_f1, col_f2 = st.columns(2)
+        col_f1, col_f2, col_f3, col_f4 = st.columns(4)
         filtro_estado = col_f1.selectbox(
-            "Filtrar por Estado de Venta",
+            "Estado de Venta",
             ["Todos", "✅ Sí", "❌ No", "⏳ Pendiente"],
         )
-        filtro_cliente = col_f2.text_input("Filtrar por RUT o Razón Social", value="")
+        opciones_mat_stats = ["Todos"] + (
+            sorted(df_items_all["Material"].unique().tolist()) if not df_items_all.empty else []
+        )
+        filtro_mat_stats = col_f2.selectbox("Material", opciones_mat_stats)
 
-        filas_stats = []
+        df_fmt_base = (
+            df_items_all if filtro_mat_stats == "Todos" else df_items_all[df_items_all["Material"] == filtro_mat_stats]
+        )
+        opciones_fmt_stats = ["Todos"] + (
+            sorted(df_fmt_base["Formato"].unique().tolist()) if not df_fmt_base.empty else []
+        )
+        filtro_fmt_stats = col_f3.selectbox("Formato", opciones_fmt_stats)
+
+        opciones_color_stats = ["Todos"] + (
+            sorted(df_fmt_base["Color / Variante"].unique().tolist()) if not df_fmt_base.empty else []
+        )
+        filtro_color_stats = col_f4.selectbox("Color / Variante", opciones_color_stats)
+
+        filtro_cliente = st.text_input("Filtrar por RUT o Razón Social", value="")
+
+        # Aplicar filtros a ítems
+        df_items_filt = df_items_all.copy()
+        if not df_items_filt.empty:
+            if filtro_estado != "Todos":
+                df_items_filt = df_items_filt[df_items_filt["Venta"] == filtro_estado]
+            if filtro_mat_stats != "Todos":
+                df_items_filt = df_items_filt[df_items_filt["Material"] == filtro_mat_stats]
+            if filtro_fmt_stats != "Todos":
+                df_items_filt = df_items_filt[df_items_filt["Formato"] == filtro_fmt_stats]
+            if filtro_color_stats != "Todos":
+                df_items_filt = df_items_filt[df_items_filt["Color / Variante"] == filtro_color_stats]
+            if filtro_cliente.strip():
+                q = filtro_cliente.strip().lower()
+                df_items_filt = df_items_filt[
+                    df_items_filt["RUT"].str.lower().str.contains(q, na=False)
+                    | df_items_filt["Cliente"].str.lower().str.contains(q, na=False)
+                ]
+
+        # Filtrar presupuestos para confirmación de estado
         presupuestos_filtrados = []
         for p in presupuestos:
             rut_p = p.get("cliente_rut", "")
             nombre_p = mapa_clientes.get(rut_p, rut_p)
             estado_txt = _formatear_estado_venta(p.get("venta_concretada"))
-            total_p = float(p.get("total_final") or 0.0)
-            neto_p = float(p.get("total_neto") or 0.0)
-
             if filtro_estado != "Todos" and estado_txt != filtro_estado:
                 continue
             if filtro_cliente.strip():
                 q = filtro_cliente.strip().lower()
                 if q not in rut_p.lower() and q not in nombre_p.lower():
                     continue
-
             presupuestos_filtrados.append(p)
-            filas_stats.append(
-                {
-                    "PRES Nº": p.get("pres_nro"),
-                    "RUT Cliente": rut_p,
-                    "Cliente": nombre_p,
-                    "Venta": estado_txt,
-                    "Fecha": str(p.get("fecha_emision", "")),
-                    "Neto (CLP)": neto_p,
-                    "Total (CLP)": total_p,
-                    "FSC Nº": p.get("fsc_nro") or "-",
-                }
-            )
 
-        df_stats = pd.DataFrame(filas_stats)
-
-        if df_stats.empty:
+        if df_items_filt.empty:
             st.warning("No hay registros que coincidan con los filtros seleccionados.")
         else:
-            st.subheader("📈 Monto por Estado de Venta")
-            resumen_estado = (
-                df_stats.groupby("Venta", as_index=False)["Total (CLP)"]
-                .sum()
-                .set_index("Venta")
+            st.subheader("⚖️ Kilos Cotizados por Material y Formato")
+            df_mat_fmt = (
+                df_items_filt.groupby(["Material", "Formato"], as_index=False)
+                .agg(
+                    Unidades=("Cantidad", "sum"),
+                    Kilos=("Kilos", "sum"),
+                    Neto_CLP=("Neto (CLP)", "sum"),
+                    Total_CLP=("Total (CLP)", "sum"),
+                )
+                .sort_values("Kilos", ascending=False)
             )
-            st.bar_chart(resumen_estado)
+            df_mat_fmt["Material - Formato"] = df_mat_fmt["Material"] + " | " + df_mat_fmt["Formato"]
 
-            st.subheader("📋 Detalle de Cotizaciones")
+            col_g1, col_g2 = st.columns([1.3, 1.7])
+            with col_g1:
+                st.bar_chart(df_mat_fmt.set_index("Material - Formato")["Kilos"])
+            with col_g2:
+                st.dataframe(
+                    df_mat_fmt[["Material", "Formato", "Unidades", "Kilos", "Neto_CLP", "Total_CLP"]].rename(
+                        columns={"Neto_CLP": "Neto (CLP)", "Total_CLP": "Total (CLP)"}
+                    ).style.format(
+                        {
+                            "Kilos": "{:,.2f} kg",
+                            "Neto (CLP)": "${:,.0f}",
+                            "Total (CLP)": "${:,.0f}",
+                        }
+                    ),
+                    use_container_width=True,
+                    hide_index=True,
+                )
+
+            st.markdown("---")
+            st.subheader("🎨 Estadística por Material, Colores / Variantes y Medidas")
+            t_mat, t_col, t_med = st.tabs(["🧪 Por Material", "🎨 Por Color / Variante", "📏 Por Medidas"])
+
+            with t_mat:
+                df_por_mat = (
+                    df_items_filt.groupby("Material", as_index=False)
+                    .agg(
+                        Unidades=("Cantidad", "sum"),
+                        Kilos=("Kilos", "sum"),
+                        Total_CLP=("Total (CLP)", "sum"),
+                    )
+                    .sort_values("Kilos", ascending=False)
+                )
+                st.dataframe(
+                    df_por_mat.style.format({"Kilos": "{:,.2f} kg", "Total_CLP": "${:,.0f}"}),
+                    use_container_width=True,
+                    hide_index=True,
+                )
+
+            with t_col:
+                df_por_col = (
+                    df_items_filt.groupby(["Material", "Color / Variante"], as_index=False)
+                    .agg(
+                        Unidades=("Cantidad", "sum"),
+                        Kilos=("Kilos", "sum"),
+                        Total_CLP=("Total (CLP)", "sum"),
+                    )
+                    .sort_values("Kilos", ascending=False)
+                )
+                st.dataframe(
+                    df_por_col.style.format({"Kilos": "{:,.2f} kg", "Total_CLP": "${:,.0f}"}),
+                    use_container_width=True,
+                    hide_index=True,
+                )
+
+            with t_med:
+                df_por_med = (
+                    df_items_filt.groupby(["Material", "Formato", "Medidas"], as_index=False)
+                    .agg(
+                        Veces_Cotizada=("PRES Nº", "count"),
+                        Unidades=("Cantidad", "sum"),
+                        Kilos=("Kilos", "sum"),
+                        Total_CLP=("Total (CLP)", "sum"),
+                    )
+                    .sort_values("Unidades", ascending=False)
+                )
+                st.dataframe(
+                    df_por_med.style.format({"Kilos": "{:,.2f} kg", "Total_CLP": "${:,.0f}"}),
+                    use_container_width=True,
+                    hide_index=True,
+                )
+
+            st.markdown("---")
+            st.subheader("📋 Detalle de Ítems Cotizados")
             st.dataframe(
-                df_stats.style.format(
+                df_items_filt[
+                    [
+                        "PRES Nº",
+                        "Fecha",
+                        "RUT",
+                        "Cliente",
+                        "Venta",
+                        "Material",
+                        "Formato",
+                        "Color / Variante",
+                        "Medidas",
+                        "Cantidad",
+                        "Kilos",
+                        "Total (CLP)",
+                    ]
+                ].style.format(
                     {
-                        "Neto (CLP)": "${:,.0f}",
+                        "Kilos": "{:,.2f} kg",
                         "Total (CLP)": "${:,.0f}",
                     }
                 ),
@@ -1305,6 +1581,8 @@ elif opcion_menu == "📊 Estadistica":
                 hide_index=True,
             )
 
+        if presupuestos_filtrados:
+            st.markdown("---")
             st.markdown("#### 🎯 Confirmar / Cancelar / Dejar Pendiente Cotización")
             mapa_pres_stats = {
                 f"PRES Nº {p.get('pres_nro')} [{_formatear_estado_venta(p.get('venta_concretada'))}] — "
