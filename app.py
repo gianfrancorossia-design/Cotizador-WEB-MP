@@ -1,12 +1,19 @@
+import base64
 from datetime import datetime
+from email.message import EmailMessage
 import html
+import io
 import math
 import os
 import re
+import smtplib
+
 import pandas as pd
+import requests
 import streamlit as st
 import streamlit.components.v1 as components
 from supabase import create_client
+from weasyprint import HTML
 
 st.set_page_config(page_title="Cotizador Avanzado", layout="wide")
 
@@ -15,13 +22,20 @@ st.set_page_config(page_title="Cotizador Avanzado", layout="wide")
 def get_secret(key_name, default_val=""):
     val = os.environ.get(key_name)
     if val:
-        return val
+        return str(val).strip()
     try:
         if key_name in st.secrets:
-            return st.secrets[key_name]
+            return str(st.secrets[key_name]).strip()
     except Exception:
         pass
-    return default_val
+    return str(default_val).strip()
+
+
+def normalizar_supabase_url(raw_url: str) -> str:
+    url = (raw_url or "").strip().strip('"').strip("'")
+    if url and not url.startswith("http"):
+        url = f"https://{url}"
+    return url.rstrip("/")
 
 
 ADMIN_PASSWORD = get_secret("ADMIN_PASSWORD")
@@ -76,8 +90,8 @@ def inferir_usuario_desde_presupuesto(presupuesto: dict) -> tuple[str, str]:
 # --- 1. INICIALIZAR SUPABASE ---
 @st.cache_resource
 def init_supabase():
-    url = get_secret("SUPABASE_URL")
-    key = get_secret("SUPABASE_KEY")
+    url = normalizar_supabase_url(get_secret("SUPABASE_URL"))
+    key = get_secret("SUPABASE_KEY").replace("\n", "").replace("\r", "").strip()
 
     if not url or not key:
         st.error(
@@ -93,6 +107,293 @@ def init_supabase():
 
 
 supabase = init_supabase()
+
+
+# --- 1.1. FUNCIONES DE PDF, STORAGE, CORREO SMTP Y WHATSAPP CLOUD API ---
+def normalizar_telefono_wa(telefono: str, codigo_pais_default: str = "56") -> str:
+    digits = re.sub(r"\D", "", telefono or "")
+    if not digits:
+        return ""
+    if digits.startswith("00"):
+        digits = digits[2:]
+    if len(digits) == 9 and digits.startswith("9"):
+        return f"{codigo_pais_default}{digits}"
+    return digits
+
+
+def generar_pdf_cotizacion(cliente: dict, carrito: list[dict], meta_doc: dict) -> bytes:
+    """Genera el PDF de cotización en memoria con WeasyPrint (CSS limpio compatible)."""
+    esc = lambda v: html.escape(str(v or "")).replace("\n", "<br>")
+
+    filas_html = []
+    total_neto = 0.0
+    for item in carrito:
+        cant = float(item.get("Cant.", item.get("cantidad", 1)) or 1)
+        neto_item = float(item.get("Neto (CLP)", item.get("neto_clp", 0.0)) or 0.0)
+        total_neto += neto_item
+        valor_unit = neto_item / cant if cant else neto_item
+        desc_txt = str(item.get("Descuento", item.get("descuento", "0.0%")))
+        desc_limpio = desc_txt.replace("%", "").strip()
+        try:
+            es_cero = float(desc_limpio) == 0.0
+        except ValueError:
+            es_cero = False
+        desc_sufijo = "" if es_cero else f" (Dscto. {esc(desc_txt)})"
+        desc_raw = item.get("Descripción", item.get("descripcion", ""))
+        cant_fmt = f"{int(cant)}" if cant.is_integer() else f"{cant:g}"
+        filas_html.append(
+            f"""
+            <tr>
+              <td class="tc">{esc(cant_fmt)}</td>
+              <td>{esc(desc_raw)}{desc_sufijo}</td>
+              <td class="tr">{_fmt_clp(valor_unit)}</td>
+              <td class="tr">{_fmt_clp(neto_item)}</td>
+            </tr>
+            """
+        )
+
+    total_iva = total_neto * 0.19
+    total_final = total_neto + total_iva
+    pres_nro = esc(meta_doc.get("pres_nro", ""))
+    fsc_nro = esc(meta_doc.get("fsc_nro", ""))
+    fecha_str = esc(meta_doc.get("fecha", datetime.now().strftime("%d-%m-%Y")))
+    comuna_str = esc(meta_doc.get("comuna", ""))
+    giro_str = esc(meta_doc.get("giro", ""))
+    ciudad_str = esc(meta_doc.get("ciudad", ""))
+    rep_ventas_str = esc(meta_doc.get("rep_ventas", ""))
+    vendedor_str = esc(
+        meta_doc.get("vendedor")
+        or meta_doc.get("usuario_nombre")
+        or meta_doc.get("rep_ventas")
+        or ""
+    )
+    obs_str = esc(
+        meta_doc.get("observaciones", "Plazo de entrega por confirmar con la orden de compra")
+    )
+
+    html_pdf = f"""<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <style>
+    @page {{ size: letter portrait; margin: 10mm; }}
+    body {{ font-family: Arial, Helvetica, sans-serif; font-size: 11px; color: #000; margin: 0; }}
+    .box {{ border: 1.5px solid #000; padding: 8px 10px; margin-bottom: 8px; }}
+    .header-table {{ width: 100%; border-collapse: collapse; }}
+    .header-table td {{ vertical-align: middle; }}
+    .badge {{ border: 1px solid #000; background: #e5e7eb; padding: 4px 6px; font-weight: bold; margin-bottom: 5px; font-size: 11px; }}
+    .info-table {{ width: 100%; border-collapse: collapse; }}
+    .info-table td {{ padding: 2px 4px; vertical-align: top; }}
+    .titulo {{ border: 1.5px solid #000; background: #f9fafb; text-align: center; font-weight: bold; padding: 5px; margin-bottom: 8px; }}
+    .items {{ width: 100%; border-collapse: collapse; border: 1.5px solid #000; }}
+    .items th {{ background: #f3f4f6; border: 1px solid #000; padding: 6px; font-weight: bold; }}
+    .items td {{ border-left: 1px solid #000; border-right: 1px solid #000; border-bottom: 1px solid #d1d5db; padding: 5px 6px; }}
+    .tc {{ text-align: center; }}
+    .tr {{ text-align: right; }}
+    .totales-wrap {{ width: 100%; border-collapse: collapse; border: 1.5px solid #000; border-top: none; }}
+    .totales-table {{ width: 220px; border-collapse: collapse; margin-left: auto; border-left: 1.5px solid #000; }}
+    .totales-table td {{ border-bottom: 1px solid #000; padding: 4px 8px; }}
+    .totales-table .lbl {{ background: #f9fafb; font-weight: bold; border-right: 1px solid #000; }}
+    .totales-table .final td {{ background: #f3f4f6; font-weight: bold; border-bottom: none; }}
+    .obs {{ border: 1.5px solid #000; border-top: none; padding: 8px 10px; min-height: 45px; margin-bottom: 12px; }}
+    .firma {{ width: 310px; border: 1.5px solid #000; }}
+    .firma-body {{ padding: 8px 10px; line-height: 1.9; }}
+    .firma-foot {{ background: #000; color: #fff; text-align: center; font-weight: bold; padding: 4px; font-size: 10px; letter-spacing: 0.5px; }}
+  </style>
+</head>
+<body>
+  <div class="box">
+    <table class="header-table">
+      <tr>
+        <td style="width:28%;">
+          <div style="font-size:18px; font-weight:bold; color:#0b6b3a;">mecanica plastica</div>
+          <div style="font-size:10px; font-weight:bold; letter-spacing:0.5px;">PLASTICOS TECNICOS</div>
+        </td>
+        <td style="width:44%; text-align:center;">
+          <div style="font-size:13px; font-weight:bold;">MECANICA PLASTICA LIMITADA</div>
+          <div>Avda. Vicuña Mackenna Nº 1509 - 1511</div>
+          <div>Santiago &bull; Fono: 223464400</div>
+          <div>RUT: 83.048.600-3</div>
+        </td>
+        <td style="width:28%;">
+          <div class="badge">PRES Nº: {pres_nro}</div>
+          <div class="badge" style="margin-bottom:0;">FSC Nº: {fsc_nro}</div>
+        </td>
+      </tr>
+    </table>
+  </div>
+
+  <div class="box">
+    <table class="info-table">
+      <tr>
+        <td style="width:14%;"><b>Fecha</b></td><td style="width:40%;">: {fecha_str}</td>
+        <td style="width:14%;"></td><td style="width:32%;"></td>
+      </tr>
+      <tr>
+        <td><b>Señor (es)</b></td><td>: {esc(cliente.get("razon_social", ""))}</td>
+        <td><b>RUT</b></td><td>: {esc(cliente.get("rut", ""))}</td>
+      </tr>
+      <tr>
+        <td><b>Atención</b></td><td>: {esc(cliente.get("atencion", ""))}</td>
+        <td><b>Giro</b></td><td>: {giro_str}</td>
+      </tr>
+      <tr>
+        <td><b>Dirección</b></td><td>: {esc(cliente.get("direccion", ""))}</td>
+        <td><b>Ciudad</b></td><td>: {ciudad_str}</td>
+      </tr>
+      <tr>
+        <td><b>Comuna</b></td><td>: {comuna_str}</td>
+        <td><b>Rep Ventas</b></td><td>: {rep_ventas_str}</td>
+      </tr>
+      <tr>
+        <td><b>Fono</b></td><td>: {esc(cliente.get("fono", ""))}</td>
+        <td></td><td></td>
+      </tr>
+    </table>
+  </div>
+
+  <div class="titulo">Nos es grato cotizar(les) lo siguiente</div>
+
+  <table class="items">
+    <thead>
+      <tr>
+        <th style="width:12%;">Cantidad</th>
+        <th style="width:56%;">Descripción</th>
+        <th style="width:16%;">Valor Unit</th>
+        <th style="width:16%;">Total</th>
+      </tr>
+    </thead>
+    <tbody>
+      {"".join(filas_html)}
+    </tbody>
+  </table>
+
+  <table class="totales-wrap">
+    <tr>
+      <td style="padding:0;">
+        <table class="totales-table">
+          <tr><td class="lbl">NETO :</td><td class="tr">{_fmt_clp(total_neto)}</td></tr>
+          <tr><td class="lbl">IVA :</td><td class="tr">{_fmt_clp(total_iva)}</td></tr>
+          <tr class="final"><td class="lbl">TOTAL :</td><td class="tr">{_fmt_clp(total_final)}</td></tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+
+  <div class="obs"><b>Observaciones:</b> {obs_str}</div>
+
+  <div class="firma">
+    <div class="firma-body">
+      Nombre : ........................................<br>
+      RUT : ...........................................<br>
+      Fecha : .........................................<br>
+      Firma : .........................................
+    </div>
+    <div class="firma-foot">APROBACION DEL CLIENTE</div>
+  </div>
+  <div style="margin-top:6px; font-weight:bold; font-size:10px;">Vendedor: {vendedor_str}</div>
+</body>
+</html>"""
+
+    return HTML(string=html_pdf).write_pdf()
+
+
+def subir_pdf_supabase_storage(pdf_bytes: bytes, filename: str, bucket: str = "cotizaciones") -> str:
+    path = f"pdfs/{filename}"
+    supabase.storage.from_(bucket).upload(
+        path=path,
+        file=pdf_bytes,
+        file_options={"content-type": "application/pdf", "upsert": "true"},
+    )
+    return supabase.storage.from_(bucket).get_public_url(path)
+
+
+def enviar_correo_cotizacion_pdf(
+    destinatario: str,
+    asunto: str,
+    cuerpo: str,
+    pdf_bytes: bytes,
+    filename: str,
+) -> tuple[bool, str]:
+    host = get_secret("SMTP_HOST")
+    port = int(get_secret("SMTP_PORT", "587") or "587")
+    user = get_secret("SMTP_USER")
+    password = get_secret("SMTP_PASS")
+    sender = get_secret("SMTP_FROM", user)
+
+    if not all([host, user, password, sender]):
+        return False, "Faltan credenciales SMTP en Secrets."
+
+    msg = EmailMessage()
+    msg["Subject"] = asunto
+    msg["From"] = sender
+    msg["To"] = destinatario
+    msg.set_content(cuerpo)
+    msg.add_attachment(pdf_bytes, maintype="application", subtype="pdf", filename=filename)
+
+    try:
+        with smtplib.SMTP(host, port, timeout=30) as server:
+            server.starttls()
+            server.login(user, password)
+            server.send_message(msg)
+        return True, "Correo enviado correctamente."
+    except Exception as exc:
+        return False, f"Error SMTP: {exc}"
+
+
+def enviar_whatsapp_documento_pdf(
+    telefono: str,
+    pdf_url: str,
+    filename: str,
+    caption: str = "",
+) -> tuple[bool, str]:
+    phone_id = get_secret("WA_PHONE_NUMBER_ID")
+    token = get_secret("WA_ACCESS_TOKEN")
+    api_version = get_secret("WA_API_VERSION", "v21.0")
+    to_phone = normalizar_telefono_wa(telefono)
+
+    if not all([phone_id, token, to_phone]):
+        return False, "Faltan credenciales de WhatsApp Cloud API o el teléfono no es válido."
+
+    url = f"https://graph.facebook.com/{api_version}/{phone_id}/messages"
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "messaging_product": "whatsapp",
+        "to": to_phone,
+        "type": "document",
+        "document": {
+            "link": pdf_url,
+            "filename": filename,
+            "caption": caption[:1024],
+        },
+    }
+
+    try:
+        resp = requests.post(url, headers=headers, json=payload, timeout=30)
+        if resp.status_code in (200, 201):
+            return True, "WhatsApp enviado correctamente."
+        return False, f"Error WA ({resp.status_code}): {resp.text}"
+    except Exception as exc:
+        return False, f"Excepción WA: {exc}"
+
+
+def mostrar_visor_y_descarga_pdf(pdf_bytes: bytes, filename: str, key_suffix: str = "") -> None:
+    st.download_button(
+        label="⬇️ Descargar Cotización en PDF",
+        data=io.BytesIO(pdf_bytes),
+        file_name=filename,
+        mime="application/pdf",
+        key=f"dl_pdf_{key_suffix}",
+    )
+    b64_pdf = base64.b64encode(pdf_bytes).decode("utf-8")
+    iframe = (
+        f'<iframe src="data:application/pdf;base64,{b64_pdf}" '
+        f'width="100%" height="680" type="application/pdf"></iframe>'
+    )
+    st.markdown(iframe, unsafe_allow_html=True)
 
 
 # --- 2. CONFIGURACIÓN GLOBAL (DÓLAR OBSERVADO EN SUPABASE) ---
@@ -348,7 +649,7 @@ def guardar_presupuesto_cliente(
         cant_item = int(item.get("Cant.", 1) or 1)
         kg_unit = float(item.get("Kg Unit.", 0.0) or 0.0)
         kg_tot = float(item.get("Kg Totales", round(kg_unit * cant_item, 3)) or 0.0)
-        desc_str = str(item.get("Descuento", "0.0%"))
+        desc_str = str(item.get("Descripción", ""))
         mat_val = str(item.get("Material", "") or "")
         fmt_val = str(item.get("Formato", "") or "")
         color_val = str(item.get("Color / Variante", "") or extraer_color_variante(fmt_val, desc_str))
@@ -399,7 +700,6 @@ def guardar_presupuesto_cliente(
     try:
         res = supabase.table("presupuestos").insert(payload).execute()
     except Exception:
-        # Compatibilidad si la tabla aún no tiene columnas usuario_codigo / usuario_nombre
         payload.pop("usuario_codigo", None)
         payload.pop("usuario_nombre", None)
         res = supabase.table("presupuestos").insert(payload).execute()
@@ -410,7 +710,6 @@ def guardar_presupuesto_cliente(
 
 
 def obtener_presupuestos_por_cliente(cliente_rut: str) -> list[dict]:
-    """Devuelve las cotizaciones guardadas para un RUT específico."""
     try:
         res = (
             supabase.table("presupuestos")
@@ -426,7 +725,6 @@ def obtener_presupuestos_por_cliente(cliente_rut: str) -> list[dict]:
 
 
 def obtener_todos_los_presupuestos() -> list[dict]:
-    """Devuelve todas las cotizaciones guardadas en Supabase."""
     try:
         res = supabase.table("presupuestos").select("*").order("pres_nro", desc=True).execute()
         return res.data or []
@@ -436,7 +734,6 @@ def obtener_todos_los_presupuestos() -> list[dict]:
 
 
 def actualizar_estado_venta(pres_nro: int, vendida: bool | None) -> bool:
-    """Actualiza en Supabase si el presupuesto se concretó en venta (True), no se concretó (False) o quedó pendiente (None)."""
     try:
         res = (
             supabase.table("presupuestos")
@@ -451,7 +748,6 @@ def actualizar_estado_venta(pres_nro: int, vendida: bool | None) -> bool:
 
 
 def eliminar_presupuesto(pres_nro: int) -> bool:
-    """Elimina permanentemente un presupuesto de Supabase (y de todas las estadísticas)."""
     try:
         res = (
             supabase.table("presupuestos")
@@ -473,7 +769,7 @@ def _formatear_estado_venta(valor) -> str:
     return "⏳ Pendiente"
 
 
-# --- 5. EXPORTACIÓN COMERCIAL (FORMATO HTML IMPRIMIBLE / PDF) ---
+# --- 5. EXPORTACIÓN COMERCIAL (FORMATO HTML IMPRIMIBLE) ---
 def _fmt_clp(valor: float) -> str:
     return f"${valor:,.0f}".replace(",", ".")
 
@@ -483,7 +779,6 @@ def generar_html_cotizacion(
     carrito: list[dict],
     meta_doc: dict,
 ) -> str:
-    """Renderiza la plantilla HTML de cotización con los ítems del carrito y totales en CLP."""
     esc = lambda v: html.escape(str(v or "")).replace("\n", "<br>")
 
     filas_html = []
@@ -566,121 +861,61 @@ def generar_html_cotizacion(
       -webkit-print-color-adjust: exact !important;
       print-color-adjust: exact !important;
     }}
-
-    .ui-font {{
-      font-family: 'Inter', sans-serif;
-    }}
-
+    .ui-font {{ font-family: 'Inter', sans-serif; }}
     .letter-sheet {{
-      width: 215.9mm;
-      min-height: 279.4mm;
-      background: #ffffff;
-      box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.15), 0 8px 10px -6px rgba(0, 0, 0, 0.1);
-      padding: 12mm 14mm;
-      box-sizing: border-box;
-      display: flex;
-      flex-direction: column;
+      width: 215.9mm; min-height: 279.4mm; background: #ffffff;
+      box-shadow: 0 10px 25px -5px rgba(0,0,0,0.15), 0 8px 10px -6px rgba(0,0,0,0.1);
+      padding: 12mm 14mm; box-sizing: border-box; display: flex; flex-direction: column;
     }}
-
     .box-border-thick {{ border: 1.5px solid #000000; }}
     .border-bottom-thick {{ border-bottom: 1.5px solid #000000; }}
     .border-top-thick {{ border-top: 1.5px solid #000000; }}
     .border-left-thick {{ border-left: 1.5px solid #000000; }}
     .border-right-thick {{ border-right: 1.5px solid #000000; }}
-
     @media print {{
-      @page {{
-        size: letter portrait;
-        margin: 8mm;
-      }}
-      body {{
-        background: #ffffff !important;
-        padding: 0 !important;
-        margin: 0 !important;
-      }}
-      .no-print {{
-        display: none !important;
-      }}
-      .sheet-wrapper {{
-        padding: 0 !important;
-        margin: 0 !important;
-        display: block !important;
-      }}
-      .letter-sheet {{
-        width: 100%;
-        min-height: 262mm;
-        box-shadow: none !important;
-        padding: 4mm 6mm;
-        margin: 0 auto;
-      }}
+      @page {{ size: letter portrait; margin: 8mm; }}
+      body {{ background: #ffffff !important; padding: 0 !important; margin: 0 !important; }}
+      .no-print {{ display: none !important; }}
+      .sheet-wrapper {{ padding: 0 !important; margin: 0 !important; display: block !important; }}
+      .letter-sheet {{ width: 100%; min-height: 262mm; box-shadow: none !important; padding: 4mm 6mm; margin: 0 auto; }}
     }}
-
     @media screen and (max-width: 840px) {{
-      .sheet-wrapper {{
-        overflow-x: auto;
-        justify-content: flex-start;
-      }}
+      .sheet-wrapper {{ overflow-x: auto; justify-content: flex-start; }}
     }}
   </style>
 </head>
 <body class="bg-slate-200 text-black min-h-screen flex flex-col">
-
   <header class="no-print ui-font sticky top-0 z-50 bg-slate-900 text-white border-b border-slate-700 shadow-md">
     <div class="max-w-5xl mx-auto px-4 py-3 flex flex-wrap items-center justify-between gap-3">
       <div class="flex items-center gap-3">
-        <div class="w-8 h-8 rounded-lg bg-emerald-600 flex items-center justify-center font-bold text-sm">
-          MP
-        </div>
+        <div class="w-8 h-8 rounded-lg bg-emerald-600 flex items-center justify-center font-bold text-sm">MP</div>
         <div>
           <h1 class="text-sm font-semibold leading-tight">Vista Previa: FORMATO COTIZACION.xls</h1>
           <p class="text-xs text-slate-400">Mecánica Plástica Limitada &bull; Formato Carta</p>
         </div>
       </div>
-
       <div class="flex items-center gap-2.5">
-        <span id="copyFeedback" class="hidden text-xs font-medium text-emerald-400 bg-emerald-950/80 border border-emerald-700 px-2.5 py-1.5 rounded-lg">
-          ¡Código HTML copiado!
-        </span>
-
-        <button
-          type="button"
-          onclick="copyHtmlCode()"
-          class="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium bg-slate-800 hover:bg-slate-700 active:bg-slate-600 text-slate-100 border border-slate-600 rounded-lg transition cursor-pointer"
-          title="Copiar código HTML completo al portapapeles">
-          Copiar HTML
-        </button>
-
-        <button
-          type="button"
-          onclick="window.print()"
-          class="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 active:bg-emerald-700 text-white rounded-lg shadow-sm transition cursor-pointer"
-          title="Imprimir o guardar como PDF">
-          Imprimir / Guardar PDF
-        </button>
+        <span id="copyFeedback" class="hidden text-xs font-medium text-emerald-400 bg-emerald-950/80 border border-emerald-700 px-2.5 py-1.5 rounded-lg">¡Código HTML copiado!</span>
+        <button type="button" onclick="copyHtmlCode()" class="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-600 rounded-lg cursor-pointer">Copiar HTML</button>
+        <button type="button" onclick="window.print()" class="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg cursor-pointer">Imprimir / Guardar PDF</button>
       </div>
     </div>
   </header>
 
   <main class="sheet-wrapper flex-1 flex justify-center items-start py-6 px-4">
     <article id="quotationDocument" class="letter-sheet text-[11.5px] leading-[1.35] text-black select-text">
-
-      <!-- 1. ENCABEZADO -->
       <section class="box-border-thick flex justify-between items-center px-3 py-2 mb-2.5 gap-3">
         <div class="w-[175px] h-[82px] flex items-center justify-center shrink-0">
-          <svg viewBox="0 0 280 128" class="w-full h-full" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Logo Mecánica Plástica - Plásticos Técnicos">
+          <svg viewBox="0 0 280 128" class="w-full h-full" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Logo Mecánica Plástica">
             <defs>
               <linearGradient id="mpGreenGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-                <stop offset="0%" stop-color="#0b6b3a"/>
-                <stop offset="100%" stop-color="#074d29"/>
+                <stop offset="0%" stop-color="#0b6b3a"/><stop offset="100%" stop-color="#074d29"/>
               </linearGradient>
               <linearGradient id="gearGrayGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-                <stop offset="0%" stop-color="#a3a8ad"/>
-                <stop offset="100%" stop-color="#767b80"/>
+                <stop offset="0%" stop-color="#a3a8ad"/><stop offset="100%" stop-color="#767b80"/>
               </linearGradient>
             </defs>
-
             <g transform="translate(62, 64)">
-              <rect x="-41" y="-41" width="82" height="82" rx="14" ry="14" transform="rotate(45)" fill="#04331b" opacity="0.25" transform-origin="2 2"/>
               <rect x="-41" y="-41" width="82" height="82" rx="14" ry="14" transform="rotate(45)" fill="url(#mpGreenGrad)"/>
               <circle cx="34" cy="-2" r="24" fill="#ffffff"/>
               <path d="M -29 22 L -29 -6 C -29 -16 -22 -21 -14 -21 C -8 -21 -4 -18 -2 -14 C 0 -18 5 -21 11 -21 C 19 -21 24 -16 24 -6 L 24 22 L 15 22 L 15 -5 C 15 -10 12 -13 8 -13 C 4 -13 2 -10 2 -5 L 2 22 L -7 22 L -7 -5 C -7 -10 -10 -13 -14 -13 C -18 -13 -20 -10 -20 -5 L -20 22 Z" fill="#ffffff"/>
@@ -701,121 +936,58 @@ def generar_html_cotizacion(
                   <circle cx="0" cy="0" r="15.2"/>
                 </g>
                 <circle cx="0" cy="0" r="7.5" fill="#ffffff" stroke="#4b5563" stroke-width="0.8"/>
-                <circle cx="0" cy="-7.5" r="1.4" fill="#ffffff"/>
-                <circle cx="7.5" cy="0" r="1.4" fill="#ffffff"/>
-                <circle cx="0" cy="7.5" r="1.4" fill="#ffffff"/>
-                <circle cx="-7.5" cy="0" r="1.4" fill="#ffffff"/>
               </g>
             </g>
-
-            <text x="128" y="54" font-family="Impact, 'Arial Narrow', 'Helvetica Neue', sans-serif" font-size="37" font-weight="700" fill="#4b4f54" letter-spacing="-0.3" transform="scale(0.86, 1.08)">
-              mecanica
-            </text>
-            <text x="128" y="88" font-family="Impact, 'Arial Narrow', 'Helvetica Neue', sans-serif" font-size="37" font-weight="700" fill="#0d7a36" letter-spacing="-0.3" transform="scale(0.86, 1.08)">
-              plastica
-            </text>
+            <text x="128" y="54" font-family="Impact, Arial Narrow, sans-serif" font-size="37" font-weight="700" fill="#4b4f54" transform="scale(0.86, 1.08)">mecanica</text>
+            <text x="128" y="88" font-family="Impact, Arial Narrow, sans-serif" font-size="37" font-weight="700" fill="#0d7a36" transform="scale(0.86, 1.08)">plastica</text>
             <rect x="110.5" y="92" width="5.4" height="22" fill="#0d7a36"/>
-            <text x="120" y="112" font-family="'Arial Narrow', Arial, sans-serif" font-size="13.5" font-weight="700" fill="#111827" letter-spacing="0.2">
-              PLASTICOS TECNICOS
-            </text>
+            <text x="120" y="112" font-family="Arial Narrow, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#111827">PLASTICOS TECNICOS</text>
           </svg>
         </div>
-
         <div class="flex-1 py-1 px-2 flex flex-col items-center justify-center text-center">
-          <div class="font-bold text-[14px] tracking-wide uppercase mb-0.5">
-            MECANICA PLASTICA LIMITADA
-          </div>
+          <div class="font-bold text-[14px] tracking-wide uppercase mb-0.5">MECANICA PLASTICA LIMITADA</div>
           <div class="text-[11px]">Avda. Vicuña Mackenna Nº 1509 - 1511</div>
           <div class="text-[11px]">Santiago</div>
           <div class="text-[11px]">Fono: 223464400</div>
           <div class="text-[11px]">Rut : 83.048.600-3</div>
         </div>
-
         <div class="w-[180px] flex flex-col justify-center gap-2 shrink-0">
           <div class="flex items-center border border-black bg-[#e5e7eb] h-[26px]">
             <span class="font-bold text-[11px] px-2 whitespace-nowrap">PRES Nº:</span>
-            <input type="text" value="{pres_nro}" aria-label="Número de Presupuesto" class="w-full h-full bg-transparent px-1.5 font-semibold text-[11px] outline-none">
+            <input type="text" value="{pres_nro}" class="w-full h-full bg-transparent px-1.5 font-semibold text-[11px] outline-none">
           </div>
           <div class="flex items-center border border-black bg-[#e5e7eb] h-[26px]">
             <span class="font-bold text-[11px] px-2 whitespace-nowrap">FSC Nº:</span>
-            <input type="text" value="{fsc_nro}" aria-label="Número de FSC" class="w-full h-full bg-transparent px-1.5 font-semibold text-[11px] outline-none">
+            <input type="text" value="{fsc_nro}" class="w-full h-full bg-transparent px-1.5 font-semibold text-[11px] outline-none">
           </div>
         </div>
       </section>
 
-      <!-- 2. BLOQUE DE DATOS DEL CLIENTE -->
       <section class="box-border-thick py-2 px-3.5 mb-2.5">
         <div class="grid grid-cols-12 gap-x-4 text-[11.5px]">
           <div class="col-span-7 space-y-1">
-            <div class="flex">
-              <span class="w-[82px] font-normal shrink-0">Fecha</span>
-              <span class="w-[14px] shrink-0">:</span>
-              <span class="flex-1">{fecha_str}</span>
-            </div>
-            <div class="flex">
-              <span class="w-[82px] font-normal shrink-0">Señor (es)</span>
-              <span class="w-[14px] shrink-0">:</span>
-              <span class="flex-1">{esc(cliente.get("razon_social", ""))}</span>
-            </div>
-            <div class="flex">
-              <span class="w-[82px] font-normal shrink-0">Atención</span>
-              <span class="w-[14px] shrink-0">:</span>
-              <span class="flex-1">{esc(cliente.get("atencion", ""))}</span>
-            </div>
-            <div class="flex">
-              <span class="w-[82px] font-normal shrink-0">Dirección</span>
-              <span class="w-[14px] shrink-0">:</span>
-              <span class="flex-1">{esc(cliente.get("direccion", ""))}</span>
-            </div>
-            <div class="flex">
-              <span class="w-[82px] font-normal shrink-0">Comuna</span>
-              <span class="w-[14px] shrink-0">:</span>
-              <span class="flex-1">{comuna_str or "&nbsp;"}</span>
-            </div>
-            <div class="flex">
-              <span class="w-[82px] font-normal shrink-0">Fono</span>
-              <span class="w-[14px] shrink-0">:</span>
-              <span class="flex-1">{esc(cliente.get("fono", ""))}</span>
-            </div>
+            <div class="flex"><span class="w-[82px] shrink-0">Fecha</span><span class="w-[14px] shrink-0">:</span><span class="flex-1">{fecha_str}</span></div>
+            <div class="flex"><span class="w-[82px] shrink-0">Señor (es)</span><span class="w-[14px] shrink-0">:</span><span class="flex-1">{esc(cliente.get("razon_social", ""))}</span></div>
+            <div class="flex"><span class="w-[82px] shrink-0">Atención</span><span class="w-[14px] shrink-0">:</span><span class="flex-1">{esc(cliente.get("atencion", ""))}</span></div>
+            <div class="flex"><span class="w-[82px] shrink-0">Dirección</span><span class="w-[14px] shrink-0">:</span><span class="flex-1">{esc(cliente.get("direccion", ""))}</span></div>
+            <div class="flex"><span class="w-[82px] shrink-0">Comuna</span><span class="w-[14px] shrink-0">:</span><span class="flex-1">{comuna_str or "&nbsp;"}</span></div>
+            <div class="flex"><span class="w-[82px] shrink-0">Fono</span><span class="w-[14px] shrink-0">:</span><span class="flex-1">{esc(cliente.get("fono", ""))}</span></div>
           </div>
-
           <div class="col-span-5 space-y-1">
-            <div class="flex">
-              <span class="flex-1">&nbsp;</span>
-            </div>
-            <div class="flex">
-              <span class="w-[78px] font-normal shrink-0">RUT</span>
-              <span class="w-[14px] shrink-0">:</span>
-              <span class="flex-1">{esc(cliente.get("rut", ""))}</span>
-            </div>
-            <div class="flex">
-              <span class="w-[78px] font-normal shrink-0">Giro</span>
-              <span class="w-[14px] shrink-0">:</span>
-              <span class="flex-1">{giro_str or "&nbsp;"}</span>
-            </div>
-            <div class="flex">
-              <span class="w-[78px] font-normal shrink-0">Ciudad</span>
-              <span class="w-[14px] shrink-0">:</span>
-              <span class="flex-1">{ciudad_str or "&nbsp;"}</span>
-            </div>
-            <div class="flex">
-              <span class="w-[78px] font-normal shrink-0">Rep Ventas</span>
-              <span class="w-[14px] shrink-0">:</span>
-              <span class="flex-1">{rep_ventas_str or "&nbsp;"}</span>
-            </div>
-            <div class="flex">
-              <span class="flex-1">&nbsp;</span>
-            </div>
+            <div class="flex"><span class="flex-1">&nbsp;</span></div>
+            <div class="flex"><span class="w-[78px] shrink-0">RUT</span><span class="w-[14px] shrink-0">:</span><span class="flex-1">{esc(cliente.get("rut", ""))}</span></div>
+            <div class="flex"><span class="w-[78px] shrink-0">Giro</span><span class="w-[14px] shrink-0">:</span><span class="flex-1">{giro_str or "&nbsp;"}</span></div>
+            <div class="flex"><span class="w-[78px] shrink-0">Ciudad</span><span class="w-[14px] shrink-0">:</span><span class="flex-1">{ciudad_str or "&nbsp;"}</span></div>
+            <div class="flex"><span class="w-[78px] shrink-0">Rep Ventas</span><span class="w-[14px] shrink-0">:</span><span class="flex-1">{rep_ventas_str or "&nbsp;"}</span></div>
+            <div class="flex"><span class="flex-1">&nbsp;</span></div>
           </div>
         </div>
       </section>
 
-      <!-- 3. TÍTULO DE SECCIÓN -->
       <section class="box-border-thick py-1.5 px-3 text-center font-semibold text-[11.5px] mb-2.5 bg-[#f9fafb]">
         Nos es grato cotizar(les) lo siguiente
       </section>
 
-      <!-- 4, 5 y 6. CUERPO PRINCIPAL DE LA COTIZACIÓN -->
       <section class="box-border-thick flex-1 flex flex-col justify-between mb-3">
         <div class="flex-1 flex flex-col">
           <table class="w-full border-collapse text-[11.5px] flex-1">
@@ -827,71 +999,42 @@ def generar_html_cotizacion(
                 <th class="w-[16%] py-1.5 px-2.5 text-center">Total</th>
               </tr>
             </thead>
-            <tbody class="align-top">
-              {cuerpo_tabla}
-            </tbody>
+            <tbody class="align-top">{cuerpo_tabla}</tbody>
           </table>
         </div>
-
         <div class="border-top-thick flex justify-end">
           <div class="w-[32%] border-left-thick">
             <div class="flex border-b border-black">
-              <div class="w-1/2 py-1 px-2.5 font-bold text-left border-right-thick bg-[#f9fafb]">NETO :</div>
+              <div class="w-1/2 py-1 px-2.5 font-bold border-right-thick bg-[#f9fafb]">NETO :</div>
               <div class="w-1/2 py-1 px-2.5 text-right font-semibold tabular-nums">{_fmt_clp(total_neto)}</div>
             </div>
             <div class="flex border-b border-black">
-              <div class="w-1/2 py-1 px-2.5 font-bold text-left border-right-thick bg-[#f9fafb]">IVA :</div>
+              <div class="w-1/2 py-1 px-2.5 font-bold border-right-thick bg-[#f9fafb]">IVA :</div>
               <div class="w-1/2 py-1 px-2.5 text-right font-semibold tabular-nums">{_fmt_clp(total_iva)}</div>
             </div>
             <div class="flex">
-              <div class="w-1/2 py-1.5 px-2.5 font-bold text-left border-right-thick bg-[#f3f4f6]">TOTAL :</div>
+              <div class="w-1/2 py-1.5 px-2.5 font-bold border-right-thick bg-[#f3f4f6]">TOTAL :</div>
               <div class="w-1/2 py-1.5 px-2.5 text-right font-bold tabular-nums bg-[#f3f4f6]">{_fmt_clp(total_final)}</div>
             </div>
           </div>
         </div>
-
-        <div class="border-top-thick px-3 py-2 min-h-[68px] flex flex-col justify-between">
-          <div class="text-[11.5px] font-medium">
-            {obs_str}
-          </div>
-          <div class="h-4">&nbsp;</div>
+        <div class="border-top-thick px-3 py-2 min-h-[68px]">
+          <div class="text-[11.5px] font-medium">{obs_str}</div>
         </div>
       </section>
 
-      <!-- 7. PIE DE PÁGINA - APROBACIÓN DEL CLIENTE -->
       <footer class="flex flex-col items-start gap-1.5">
         <div class="w-[330px] box-border-thick flex flex-col">
           <div class="px-3.5 py-2.5 space-y-2 text-[11px]">
-            <div class="flex items-baseline">
-              <span class="w-[54px] shrink-0">Nombre</span>
-              <span class="w-[10px] shrink-0">:</span>
-              <span class="flex-1 tracking-[1.5px] overflow-hidden whitespace-nowrap">..................................................</span>
-            </div>
-            <div class="flex items-baseline">
-              <span class="w-[54px] shrink-0">RUT</span>
-              <span class="w-[10px] shrink-0">:</span>
-              <span class="flex-1 tracking-[1.5px] overflow-hidden whitespace-nowrap">..................................................</span>
-            </div>
-            <div class="flex items-baseline">
-              <span class="w-[54px] shrink-0">Fecha</span>
-              <span class="w-[10px] shrink-0">:</span>
-              <span class="flex-1 tracking-[1.5px] overflow-hidden whitespace-nowrap">..................................................</span>
-            </div>
-            <div class="flex items-baseline pt-1">
-              <span class="w-[54px] shrink-0">Firma</span>
-              <span class="w-[10px] shrink-0">:</span>
-              <span class="flex-1 tracking-[1.5px] overflow-hidden whitespace-nowrap">..................................................</span>
-            </div>
+            <div class="flex items-baseline"><span class="w-[54px] shrink-0">Nombre</span><span class="w-[10px] shrink-0">:</span><span class="flex-1 overflow-hidden whitespace-nowrap">..................................................</span></div>
+            <div class="flex items-baseline"><span class="w-[54px] shrink-0">RUT</span><span class="w-[10px] shrink-0">:</span><span class="flex-1 overflow-hidden whitespace-nowrap">..................................................</span></div>
+            <div class="flex items-baseline"><span class="w-[54px] shrink-0">Fecha</span><span class="w-[10px] shrink-0">:</span><span class="flex-1 overflow-hidden whitespace-nowrap">..................................................</span></div>
+            <div class="flex items-baseline pt-1"><span class="w-[54px] shrink-0">Firma</span><span class="w-[10px] shrink-0">:</span><span class="flex-1 overflow-hidden whitespace-nowrap">..................................................</span></div>
           </div>
-          <div class="bg-black text-white text-center font-bold text-[10.5px] py-1 tracking-wider uppercase border-top-thick">
-            APROBACION DEL CLIENTE
-          </div>
+          <div class="bg-black text-white text-center font-bold text-[10.5px] py-1 tracking-wider uppercase border-top-thick">APROBACION DEL CLIENTE</div>
         </div>
-        <div class="text-[10.5px] font-semibold text-black">
-          Vendedor: {vendedor_str or "&nbsp;"}
-        </div>
+        <div class="text-[10.5px] font-semibold text-black">Vendedor: {vendedor_str or "&nbsp;"}</div>
       </footer>
-
     </article>
   </main>
 
@@ -907,16 +1050,13 @@ def generar_html_cotizacion(
         tempTextarea.select();
         document.execCommand('copy');
         document.body.removeChild(tempTextarea);
-
         const feedback = document.getElementById('copyFeedback');
         if (feedback) {{
           feedback.classList.remove('hidden');
-          setTimeout(() => {{
-            feedback.classList.add('hidden');
-          }}, 2500);
+          setTimeout(() => feedback.classList.add('hidden'), 2500);
         }}
       }} catch (err) {{
-        console.error('Error al copiar el código HTML:', err);
+        console.error('Error al copiar HTML:', err);
       }}
     }}
   </script>
@@ -926,7 +1066,7 @@ def generar_html_cotizacion(
 
 
 def _render_tabla_historial_cliente(cliente_rut: str, prefijo_key: str):
-    """Muestra las cotizaciones guardadas para `cliente_rut`, permite marcar venta (✅/❌/⏳) y descargar HTML."""
+    """Muestra las cotizaciones guardadas para `cliente_rut`, permite marcar venta y descargar PDF/HTML."""
     cotizaciones = obtener_presupuestos_por_cliente(cliente_rut)
     if not cotizaciones:
         st.caption("Aún no hay cotizaciones guardadas para este RUT.")
@@ -1019,8 +1159,9 @@ def _render_tabla_historial_cliente(cliente_rut: str, prefijo_key: str):
         "observaciones": cot_sel.get("observaciones") or "Plazo de entrega por confirmar con la orden de compra",
     }
 
+    col_d1, col_d2 = st.columns(2)
     html_guardado = generar_html_cotizacion(cliente=cli_data, carrito=items_guardados, meta_doc=meta_guardada)
-    st.download_button(
+    col_d1.download_button(
         label=f"⬇️ Descargar PRES Nº {pres_nro_sel} (.html)",
         data=html_guardado.encode("utf-8"),
         file_name=f"cotizacion_{cliente_rut}_PRES_{pres_nro_sel}.html",
@@ -1028,9 +1169,20 @@ def _render_tabla_historial_cliente(cliente_rut: str, prefijo_key: str):
         key=f"{prefijo_key}_dl_{pres_nro_sel}",
     )
 
+    try:
+        pdf_guardado = generar_pdf_cotizacion(cliente=cli_data, carrito=items_guardados, meta_doc=meta_guardada)
+        col_d2.download_button(
+            label=f"⬇️ Descargar PRES Nº {pres_nro_sel} (.pdf)",
+            data=io.BytesIO(pdf_guardado),
+            file_name=f"cotizacion_{cliente_rut}_PRES_{pres_nro_sel}.pdf",
+            mime="application/pdf",
+            key=f"{prefijo_key}_dl_pdf_{pres_nro_sel}",
+        )
+    except Exception as e:
+        col_d2.caption(f"No se pudo generar PDF: {e}")
+
 
 def _render_login_admin(key_form: str) -> bool:
-    """Solicita ADMIN_PASSWORD para el administrador GF (Gian-Franco Rossi)."""
     if st.session_state.admin_autenticado:
         return True
 
@@ -1054,7 +1206,6 @@ def _render_login_admin(key_form: str) -> bool:
 
 
 def _render_login_cotizador(key_form: str) -> bool:
-    """Permite ingresar como MR (Mauricio Rossi), JC (Julio Cortes) o GF (Gian-Franco Rossi)."""
     if st.session_state.usuario_cotizador or st.session_state.admin_autenticado:
         return True
 
@@ -1094,6 +1245,12 @@ if "presupuesto_emitido" not in st.session_state:
     st.session_state.presupuesto_emitido = None
 if "confirmar_eliminar_pres" not in st.session_state:
     st.session_state.confirmar_eliminar_pres = None
+if "ultimo_pdf_bytes" not in st.session_state:
+    st.session_state.ultimo_pdf_bytes = None
+if "ultimo_pdf_nombre" not in st.session_state:
+    st.session_state.ultimo_pdf_nombre = ""
+if "ultimo_pdf_url" not in st.session_state:
+    st.session_state.ultimo_pdf_url = ""
 
 
 def cliente_completo(cli):
@@ -1107,6 +1264,9 @@ def cerrar_sesion_cliente():
     st.session_state.carrito = []
     st.session_state.mostrar_vista_pdf = False
     st.session_state.presupuesto_emitido = None
+    st.session_state.ultimo_pdf_bytes = None
+    st.session_state.ultimo_pdf_nombre = ""
+    st.session_state.ultimo_pdf_url = ""
     st.rerun()
 
 
@@ -1118,6 +1278,9 @@ def cerrar_sesion_usuario():
     st.session_state.carrito = []
     st.session_state.mostrar_vista_pdf = False
     st.session_state.presupuesto_emitido = None
+    st.session_state.ultimo_pdf_bytes = None
+    st.session_state.ultimo_pdf_nombre = ""
+    st.session_state.ultimo_pdf_url = ""
     st.rerun()
 
 
@@ -1205,7 +1368,6 @@ if opcion_menu == "🧮 Cotizador":
 
         with st.form("form_completar_cliente"):
             c1, c2 = st.columns(2)
-
             rut = c1.text_input("Rut (Sin puntos, con guión)", value=cli.get("rut", ""), disabled=st.session_state.cliente_en_bd)
             razon_social = c2.text_input("Razon social", value=cli.get("razon_social", ""))
             atencion = c1.text_input("Atencion", value=cli.get("atencion", ""))
@@ -1433,7 +1595,7 @@ if opcion_menu == "🧮 Cotizador":
                 f"Peso Total: {total_kg_carrito:,.2f} kg"
             )
 
-            st.markdown("#### 📋 Datos Adicionales del Documento")
+            st.markdown("#### 📋 Datos Adicionales del Documento y Envío")
             m1, m2, m3 = st.columns(3)
             fsc_nro = m1.text_input("FSC Nº", value="")
             fecha_doc = m2.text_input("Fecha", value=datetime.now().strftime("%d-%m-%Y"))
@@ -1449,11 +1611,24 @@ if opcion_menu == "🧮 Cotizador":
                 value="Plazo de entrega por confirmar con la orden de compra",
             )
 
-            col_b1, col_b2, _ = st.columns([1.2, 1.8, 3])
+            c_env1, c_env2 = st.columns(2)
+            enviar_email_chk = c_env1.checkbox(
+                f"Enviar PDF por Correo a {cli.get('correo', '')}",
+                value=True,
+            )
+            enviar_wa_chk = c_env2.checkbox(
+                f"Enviar PDF por WhatsApp a {cli.get('fono', '')}",
+                value=False,
+            )
+
+            col_b1, col_b2, _ = st.columns([1.2, 2.2, 2.6])
             if col_b1.button("🗑️ Vaciar Carrito"):
                 st.session_state.carrito = []
                 st.session_state.mostrar_vista_pdf = False
                 st.session_state.presupuesto_emitido = None
+                st.session_state.ultimo_pdf_bytes = None
+                st.session_state.ultimo_pdf_nombre = ""
+                st.session_state.ultimo_pdf_url = ""
                 st.rerun()
 
             if col_b2.button("💾📄 Emitir y Guardar Cotización (PRES Nº)", type="primary"):
@@ -1475,12 +1650,71 @@ if opcion_menu == "🧮 Cotizador":
                         meta_doc=meta_guardar,
                     )
                     if registro:
+                        pres_nro_val = registro.get("pres_nro")
                         st.session_state.presupuesto_emitido = registro
                         st.session_state.mostrar_vista_pdf = True
+
+                        meta_pdf = {
+                            "pres_nro": pres_nro_val,
+                            "fsc_nro": fsc_nro,
+                            "fecha": fecha_doc,
+                            "comuna": comuna_doc,
+                            "giro": giro_doc,
+                            "ciudad": ciudad_doc,
+                            "rep_ventas": rep_ventas_doc or usuario_nom_activo,
+                            "vendedor": usuario_nom_activo,
+                            "usuario_nombre": usuario_nom_activo,
+                            "observaciones": obs_doc,
+                        }
+
+                        filename_pdf = f"cotizacion_{cli.get('rut', 'cliente')}_PRES_{pres_nro_val}.pdf"
+                        pdf_bytes = generar_pdf_cotizacion(
+                            cliente=cli,
+                            carrito=st.session_state.carrito,
+                            meta_doc=meta_pdf,
+                        )
+                        st.session_state.ultimo_pdf_bytes = pdf_bytes
+                        st.session_state.ultimo_pdf_nombre = filename_pdf
+
                         st.success(
-                            f"✅ Cotización guardada en el RUT **{cli['rut']}** con **PRES Nº {registro.get('pres_nro')}** "
+                            f"✅ Cotización guardada en el RUT **{cli['rut']}** con **PRES Nº {pres_nro_val}** "
                             f"a nombre de **{usuario_nom_activo} ({usuario_cod_activo})**."
                         )
+
+                        pdf_url = ""
+                        try:
+                            pdf_url = subir_pdf_supabase_storage(pdf_bytes, filename_pdf, bucket="cotizaciones")
+                            st.session_state.ultimo_pdf_url = pdf_url
+                            st.success(f"☁️ PDF guardado en Supabase Storage: {pdf_url}")
+                        except Exception as storage_err:
+                            st.warning(f"No se pudo subir el PDF a Supabase Storage: {storage_err}")
+
+                        if enviar_email_chk and cli.get("correo"):
+                            ok_mail, msg_mail = enviar_correo_cotizacion_pdf(
+                                destinatario=cli["correo"],
+                                asunto=f"Cotización PRES Nº {pres_nro_val} - Mecánica Plástica",
+                                cuerpo=(
+                                    f"Hola {cli.get('atencion') or cli.get('razon_social', '')},\n\n"
+                                    f"Adjuntamos la cotización PRES Nº {pres_nro_val} en formato PDF.\n"
+                                    + (f"Enlace directo: {pdf_url}\n" if pdf_url else "")
+                                    + "\nSaludos cordiales,\nMecánica Plástica Limitada"
+                                ),
+                                pdf_bytes=pdf_bytes,
+                                filename=filename_pdf,
+                            )
+                            (st.success if ok_mail else st.warning)(f"Correo: {msg_mail}")
+
+                        if enviar_wa_chk and cli.get("fono"):
+                            if pdf_url:
+                                ok_wa, msg_wa = enviar_whatsapp_documento_pdf(
+                                    telefono=cli["fono"],
+                                    pdf_url=pdf_url,
+                                    filename=filename_pdf,
+                                    caption=f"Cotización PRES Nº {pres_nro_val} - {cli.get('razon_social', '')}",
+                                )
+                                (st.success if ok_wa else st.warning)(f"WhatsApp: {msg_wa}")
+                            else:
+                                st.warning("WhatsApp omitido porque no se pudo obtener la URL pública del PDF en Supabase Storage.")
                     else:
                         st.error("No se pudo obtener el número correlativo al guardar la cotización.")
                 except Exception as e:
@@ -1501,21 +1735,34 @@ if opcion_menu == "🧮 Cotizador":
                     "observaciones": obs_doc,
                 }
 
-                html_cotizacion = generar_html_cotizacion(
-                    cliente=cli,
-                    carrito=st.session_state.carrito,
-                    meta_doc=meta_doc,
-                )
+                tab_pdf, tab_html = st.tabs(["📄 Vista Previa PDF", "🌐 Vista Previa HTML"])
 
-                nombre_archivo = f"cotizacion_{cli.get('rut', 'cliente')}_PRES_{reg.get('pres_nro')}.html"
-                st.download_button(
-                    label="⬇️ Descargar Cotización HTML (abrir en navegador para guardar PDF)",
-                    data=html_cotizacion.encode("utf-8"),
-                    file_name=nombre_archivo,
-                    mime="text/html",
-                )
+                with tab_pdf:
+                    if st.session_state.ultimo_pdf_bytes:
+                        if st.session_state.ultimo_pdf_url:
+                            st.caption(f"URL en Supabase Storage: {st.session_state.ultimo_pdf_url}")
+                        mostrar_visor_y_descarga_pdf(
+                            st.session_state.ultimo_pdf_bytes,
+                            st.session_state.ultimo_pdf_nombre,
+                            key_suffix=str(reg.get("pres_nro", "actual")),
+                        )
+                    else:
+                        st.info("Aún no hay PDF generado en esta sesión.")
 
-                components.html(html_cotizacion, height=1080, scrolling=True)
+                with tab_html:
+                    html_cotizacion = generar_html_cotizacion(
+                        cliente=cli,
+                        carrito=st.session_state.carrito,
+                        meta_doc=meta_doc,
+                    )
+                    nombre_archivo = f"cotizacion_{cli.get('rut', 'cliente')}_PRES_{reg.get('pres_nro')}.html"
+                    st.download_button(
+                        label="⬇️ Descargar Cotización HTML",
+                        data=html_cotizacion.encode("utf-8"),
+                        file_name=nombre_archivo,
+                        mime="text/html",
+                    )
+                    components.html(html_cotizacion, height=1080, scrolling=True)
         else:
             st.write("El carrito está vacío.")
 
