@@ -1677,38 +1677,56 @@ elif opcion_menu == "📊 Estadistica":
 
             if presupuestos_filtrados:
                 st.markdown("---")
-                st.markdown("#### 🎯 Confirmar / Cancelar / Dejar Pendiente Cotización")
-                mapa_pres_stats = {
-                    f"PRES Nº {p.get('pres_nro')} [{_formatear_estado_venta(p.get('venta_concretada'))}] — "
-                    f"{mapa_clientes.get(p.get('cliente_rut', ''), p.get('cliente_rut', ''))} "
-                    f"(${float(p.get('total_final') or 0):,.0f})": p
-                    for p in presupuestos_filtrados
-                }
+                st.markdown("#### 🎯 Estado de Venta por Cotización (✓ Aceptar / ✕ Rechazar)")
+                st.caption("Cada cotización tiene sus casillas de acción al costado para actualizar su estado en Supabase.")
 
-                sel_pres_label = st.selectbox(
-                    "Selecciona una cotización",
-                    list(mapa_pres_stats.keys()),
-                    key="stats_sel_pres",
-                )
-                cot_stats_sel = mapa_pres_stats[sel_pres_label]
-                pres_nro_stats = int(cot_stats_sel.get("pres_nro"))
+                with st.container(height=420):
+                    for p in presupuestos_filtrados:
+                        pres_nro_stats = int(p.get("pres_nro"))
+                        rut_p = p.get("cliente_rut", "")
+                        nombre_p = mapa_clientes.get(rut_p, rut_p)
+                        estado_actual = p.get("venta_concretada")
+                        estado_txt = _formatear_estado_venta(estado_actual)
+                        fecha_p = p.get("fecha_emision", "")
+                        total_p = float(p.get("total_final") or 0.0)
 
-                b_ok, b_no, b_pend, _ = st.columns([1, 1, 1, 3])
+                        col_info, col_ok, col_no, col_pend = st.columns([5.6, 0.7, 0.7, 0.7])
+                        col_info.markdown(
+                            f"**PRES Nº {pres_nro_stats}** · {estado_txt} · {nombre_p} ({rut_p}) · "
+                            f"{fecha_p} · **${total_p:,.0f}**"
+                        )
 
-                if b_ok.button("✅", key=f"stats_ok_{pres_nro_stats}", help="Confirmar venta realizada", type="primary"):
-                    if actualizar_estado_venta(pres_nro_stats, True):
-                        st.toast(f"✅ PRES Nº {pres_nro_stats} confirmado como venta realizada.")
-                        st.rerun()
+                        if col_ok.button(
+                            "✓",
+                            key=f"stats_row_ok_{pres_nro_stats}",
+                            help="Aceptar venta",
+                            type="primary" if estado_actual is True else "secondary",
+                            use_container_width=True,
+                        ):
+                            if actualizar_estado_venta(pres_nro_stats, True):
+                                st.toast(f"✅ PRES Nº {pres_nro_stats} confirmado como venta realizada.")
+                                st.rerun()
 
-                if b_no.button("❌", key=f"stats_no_{pres_nro_stats}", help="Cancelar / marcar como no concretada"):
-                    if actualizar_estado_venta(pres_nro_stats, False):
-                        st.toast(f"❌ PRES Nº {pres_nro_stats} marcado como cancelado / no concretado.")
-                        st.rerun()
+                        if col_no.button(
+                            "✕",
+                            key=f"stats_row_no_{pres_nro_stats}",
+                            help="Rechazar / cancelar venta",
+                            type="primary" if estado_actual is False else "secondary",
+                            use_container_width=True,
+                        ):
+                            if actualizar_estado_venta(pres_nro_stats, False):
+                                st.toast(f"❌ PRES Nº {pres_nro_stats} marcado como rechazado.")
+                                st.rerun()
 
-                if b_pend.button("⏳", key=f"stats_pend_{pres_nro_stats}", help="Dejar como pendiente"):
-                    if actualizar_estado_venta(pres_nro_stats, None):
-                        st.toast(f"⏳ PRES Nº {pres_nro_stats} dejado como pendiente.")
-                        st.rerun()
+                        if col_pend.button(
+                            "⏳",
+                            key=f"stats_row_pend_{pres_nro_stats}",
+                            help="Dejar pendiente",
+                            use_container_width=True,
+                        ):
+                            if actualizar_estado_venta(pres_nro_stats, None):
+                                st.toast(f"⏳ PRES Nº {pres_nro_stats} dejado como pendiente.")
+                                st.rerun()
 
 
 # =====================================================================
