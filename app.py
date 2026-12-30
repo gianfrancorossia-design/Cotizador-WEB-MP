@@ -109,7 +109,7 @@ def init_supabase():
 supabase = init_supabase()
 
 
-# --- 1.1. FUNCIONES DE PDF, STORAGE, CORREO SMTP Y WHATSAPP CLOUD API ---
+# --- 1.1. FUNCIONES DE PDF (UNIFICADO CON HTML BASE), STORAGE, CORREO SMTP Y WHATSAPP ---
 def normalizar_telefono_wa(telefono: str, codigo_pais_default: str = "56") -> str:
     digits = re.sub(r"\D", "", telefono or "")
     if not digits:
@@ -121,181 +121,53 @@ def normalizar_telefono_wa(telefono: str, codigo_pais_default: str = "56") -> st
     return digits
 
 
+def _html_para_pdf_weasyprint(html_doc: str) -> str:
+    """Adapta el HTML base de cotización para que WeasyPrint respete el layout carta idéntico."""
+    css_pdf = """
+    <style id="weasyprint-override">
+      @page {
+        size: letter portrait;
+        margin: 6mm;
+      }
+      * {
+        box-sizing: border-box !important;
+        -webkit-print-color-adjust: exact !important;
+        print-color-adjust: exact !important;
+      }
+      html, body {
+        background: #ffffff !important;
+        margin: 0 !important;
+        padding: 0 !important;
+        width: 100% !important;
+      }
+      .no-print, header {
+        display: none !important;
+      }
+      .sheet-wrapper {
+        padding: 0 !important;
+        margin: 0 !important;
+        display: block !important;
+        width: 100% !important;
+      }
+      .letter-sheet {
+        width: 100% !important;
+        min-height: auto !important;
+        box-shadow: none !important;
+        padding: 4mm 5mm !important;
+        margin: 0 !important;
+      }
+    </style>
+    """
+    if "</head>" in html_doc:
+        return html_doc.replace("</head>", f"{css_pdf}\n</head>", 1)
+    return css_pdf + html_doc
+
+
 def generar_pdf_cotizacion(cliente: dict, carrito: list[dict], meta_doc: dict) -> bytes:
-    """Genera el PDF de cotización en memoria con WeasyPrint (CSS limpio compatible)."""
-    esc = lambda v: html.escape(str(v or "")).replace("\n", "<br>")
-
-    filas_html = []
-    total_neto = 0.0
-    for item in carrito:
-        cant = float(item.get("Cant.", item.get("cantidad", 1)) or 1)
-        neto_item = float(item.get("Neto (CLP)", item.get("neto_clp", 0.0)) or 0.0)
-        total_neto += neto_item
-        valor_unit = neto_item / cant if cant else neto_item
-        desc_txt = str(item.get("Descuento", item.get("descuento", "0.0%")))
-        desc_limpio = desc_txt.replace("%", "").strip()
-        try:
-            es_cero = float(desc_limpio) == 0.0
-        except ValueError:
-            es_cero = False
-        desc_sufijo = "" if es_cero else f" (Dscto. {esc(desc_txt)})"
-        desc_raw = item.get("Descripción", item.get("descripcion", ""))
-        cant_fmt = f"{int(cant)}" if cant.is_integer() else f"{cant:g}"
-        filas_html.append(
-            f"""
-            <tr>
-              <td class="tc">{esc(cant_fmt)}</td>
-              <td>{esc(desc_raw)}{desc_sufijo}</td>
-              <td class="tr">{_fmt_clp(valor_unit)}</td>
-              <td class="tr">{_fmt_clp(neto_item)}</td>
-            </tr>
-            """
-        )
-
-    total_iva = total_neto * 0.19
-    total_final = total_neto + total_iva
-    pres_nro = esc(meta_doc.get("pres_nro", ""))
-    fsc_nro = esc(meta_doc.get("fsc_nro", ""))
-    fecha_str = esc(meta_doc.get("fecha", datetime.now().strftime("%d-%m-%Y")))
-    comuna_str = esc(meta_doc.get("comuna", ""))
-    giro_str = esc(meta_doc.get("giro", ""))
-    ciudad_str = esc(meta_doc.get("ciudad", ""))
-    rep_ventas_str = esc(meta_doc.get("rep_ventas", ""))
-    vendedor_str = esc(
-        meta_doc.get("vendedor")
-        or meta_doc.get("usuario_nombre")
-        or meta_doc.get("rep_ventas")
-        or ""
-    )
-    obs_str = esc(
-        meta_doc.get("observaciones", "Plazo de entrega por confirmar con la orden de compra")
-    )
-
-    html_pdf = f"""<!DOCTYPE html>
-<html lang="es">
-<head>
-  <meta charset="UTF-8">
-  <style>
-    @page {{ size: letter portrait; margin: 10mm; }}
-    body {{ font-family: Arial, Helvetica, sans-serif; font-size: 11px; color: #000; margin: 0; }}
-    .box {{ border: 1.5px solid #000; padding: 8px 10px; margin-bottom: 8px; }}
-    .header-table {{ width: 100%; border-collapse: collapse; }}
-    .header-table td {{ vertical-align: middle; }}
-    .badge {{ border: 1px solid #000; background: #e5e7eb; padding: 4px 6px; font-weight: bold; margin-bottom: 5px; font-size: 11px; }}
-    .info-table {{ width: 100%; border-collapse: collapse; }}
-    .info-table td {{ padding: 2px 4px; vertical-align: top; }}
-    .titulo {{ border: 1.5px solid #000; background: #f9fafb; text-align: center; font-weight: bold; padding: 5px; margin-bottom: 8px; }}
-    .items {{ width: 100%; border-collapse: collapse; border: 1.5px solid #000; }}
-    .items th {{ background: #f3f4f6; border: 1px solid #000; padding: 6px; font-weight: bold; }}
-    .items td {{ border-left: 1px solid #000; border-right: 1px solid #000; border-bottom: 1px solid #d1d5db; padding: 5px 6px; }}
-    .tc {{ text-align: center; }}
-    .tr {{ text-align: right; }}
-    .totales-wrap {{ width: 100%; border-collapse: collapse; border: 1.5px solid #000; border-top: none; }}
-    .totales-table {{ width: 220px; border-collapse: collapse; margin-left: auto; border-left: 1.5px solid #000; }}
-    .totales-table td {{ border-bottom: 1px solid #000; padding: 4px 8px; }}
-    .totales-table .lbl {{ background: #f9fafb; font-weight: bold; border-right: 1px solid #000; }}
-    .totales-table .final td {{ background: #f3f4f6; font-weight: bold; border-bottom: none; }}
-    .obs {{ border: 1.5px solid #000; border-top: none; padding: 8px 10px; min-height: 45px; margin-bottom: 12px; }}
-    .firma {{ width: 310px; border: 1.5px solid #000; }}
-    .firma-body {{ padding: 8px 10px; line-height: 1.9; }}
-    .firma-foot {{ background: #000; color: #fff; text-align: center; font-weight: bold; padding: 4px; font-size: 10px; letter-spacing: 0.5px; }}
-  </style>
-</head>
-<body>
-  <div class="box">
-    <table class="header-table">
-      <tr>
-        <td style="width:28%;">
-          <div style="font-size:18px; font-weight:bold; color:#0b6b3a;">mecanica plastica</div>
-          <div style="font-size:10px; font-weight:bold; letter-spacing:0.5px;">PLASTICOS TECNICOS</div>
-        </td>
-        <td style="width:44%; text-align:center;">
-          <div style="font-size:13px; font-weight:bold;">MECANICA PLASTICA LIMITADA</div>
-          <div>Avda. Vicuña Mackenna Nº 1509 - 1511</div>
-          <div>Santiago &bull; Fono: 223464400</div>
-          <div>RUT: 83.048.600-3</div>
-        </td>
-        <td style="width:28%;">
-          <div class="badge">PRES Nº: {pres_nro}</div>
-          <div class="badge" style="margin-bottom:0;">FSC Nº: {fsc_nro}</div>
-        </td>
-      </tr>
-    </table>
-  </div>
-
-  <div class="box">
-    <table class="info-table">
-      <tr>
-        <td style="width:14%;"><b>Fecha</b></td><td style="width:40%;">: {fecha_str}</td>
-        <td style="width:14%;"></td><td style="width:32%;"></td>
-      </tr>
-      <tr>
-        <td><b>Señor (es)</b></td><td>: {esc(cliente.get("razon_social", ""))}</td>
-        <td><b>RUT</b></td><td>: {esc(cliente.get("rut", ""))}</td>
-      </tr>
-      <tr>
-        <td><b>Atención</b></td><td>: {esc(cliente.get("atencion", ""))}</td>
-        <td><b>Giro</b></td><td>: {giro_str}</td>
-      </tr>
-      <tr>
-        <td><b>Dirección</b></td><td>: {esc(cliente.get("direccion", ""))}</td>
-        <td><b>Ciudad</b></td><td>: {ciudad_str}</td>
-      </tr>
-      <tr>
-        <td><b>Comuna</b></td><td>: {comuna_str}</td>
-        <td><b>Rep Ventas</b></td><td>: {rep_ventas_str}</td>
-      </tr>
-      <tr>
-        <td><b>Fono</b></td><td>: {esc(cliente.get("fono", ""))}</td>
-        <td></td><td></td>
-      </tr>
-    </table>
-  </div>
-
-  <div class="titulo">Nos es grato cotizar(les) lo siguiente</div>
-
-  <table class="items">
-    <thead>
-      <tr>
-        <th style="width:12%;">Cantidad</th>
-        <th style="width:56%;">Descripción</th>
-        <th style="width:16%;">Valor Unit</th>
-        <th style="width:16%;">Total</th>
-      </tr>
-    </thead>
-    <tbody>
-      {"".join(filas_html)}
-    </tbody>
-  </table>
-
-  <table class="totales-wrap">
-    <tr>
-      <td style="padding:0;">
-        <table class="totales-table">
-          <tr><td class="lbl">NETO :</td><td class="tr">{_fmt_clp(total_neto)}</td></tr>
-          <tr><td class="lbl">IVA :</td><td class="tr">{_fmt_clp(total_iva)}</td></tr>
-          <tr class="final"><td class="lbl">TOTAL :</td><td class="tr">{_fmt_clp(total_final)}</td></tr>
-        </table>
-      </td>
-    </tr>
-  </table>
-
-  <div class="obs"><b>Observaciones:</b> {obs_str}</div>
-
-  <div class="firma">
-    <div class="firma-body">
-      Nombre : ........................................<br>
-      RUT : ...........................................<br>
-      Fecha : .........................................<br>
-      Firma : .........................................
-    </div>
-    <div class="firma-foot">APROBACION DEL CLIENTE</div>
-  </div>
-  <div style="margin-top:6px; font-weight:bold; font-size:10px;">Vendedor: {vendedor_str}</div>
-</body>
-</html>"""
-
-    return HTML(string=html_pdf).write_pdf()
+    """Genera el PDF usando exactamente la misma plantilla HTML base de la cotización."""
+    html_base = generar_html_cotizacion(cliente=cliente, carrito=carrito, meta_doc=meta_doc)
+    html_pdf = _html_para_pdf_weasyprint(html_base)
+    return HTML(string=html_pdf, base_url=".").write_pdf()
 
 
 def subir_pdf_supabase_storage(pdf_bytes: bytes, filename: str, bucket: str = "cotizaciones") -> str:
@@ -769,7 +641,7 @@ def _formatear_estado_venta(valor) -> str:
     return "⏳ Pendiente"
 
 
-# --- 5. EXPORTACIÓN COMERCIAL (FORMATO HTML IMPRIMIBLE) ---
+# --- 5. EXPORTACIÓN COMERCIAL (PLANTILLA ÚNICA HTML BASE -> HTML Y PDF) ---
 def _fmt_clp(valor: float) -> str:
     return f"${valor:,.0f}".replace(",", ".")
 
