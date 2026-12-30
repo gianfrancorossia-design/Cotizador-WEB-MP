@@ -25,7 +25,52 @@ def get_secret(key_name, default_val=""):
 
 
 ADMIN_PASSWORD = get_secret("ADMIN_PASSWORD")
+ADMIN_USER = "GF"
+ADMIN_NAME = "Gian-Franco Rossi"
 DOLAR_DEFAULT = 961.61
+
+# Usuarios exclusivos del cotizador (sin acceso a Estadística ni Panel Administrador)
+USUARIOS_COTIZADOR = {
+    "MR": {"clave": "123", "nombre": "Mauricio Rossi"},
+    "JC": {"clave": "123", "nombre": "Julio Cortes"},
+}
+
+NOMBRES_USUARIOS = {
+    "MR": "Mauricio Rossi",
+    "JC": "Julio Cortes",
+    "GF": "Gian-Franco Rossi",
+}
+
+
+def obtener_info_usuario_actual() -> tuple[str, str]:
+    """Devuelve (codigo, nombre_completo) del usuario autenticado o ('', '')."""
+    if st.session_state.admin_autenticado:
+        return ADMIN_USER, ADMIN_NAME
+    cod = st.session_state.usuario_cotizador
+    if cod and cod in USUARIOS_COTIZADOR:
+        return cod, USUARIOS_COTIZADOR[cod]["nombre"]
+    return "", ""
+
+
+def inferir_usuario_desde_presupuesto(presupuesto: dict) -> tuple[str, str]:
+    """Obtiene (codigo, nombre) desde el registro o infiere desde `rep_ventas` para datos antiguos."""
+    cod = str(presupuesto.get("usuario_codigo") or "").strip().upper()
+    nom = str(presupuesto.get("usuario_nombre") or "").strip()
+
+    if cod in NOMBRES_USUARIOS:
+        return cod, nom or NOMBRES_USUARIOS[cod]
+
+    rep = str(presupuesto.get("rep_ventas") or "").strip()
+    rep_upper = rep.upper()
+    for k, v in NOMBRES_USUARIOS.items():
+        if rep_upper == k or v.upper() in rep_upper:
+            return k, v
+
+    if nom:
+        return cod or "OTRO", nom
+    if rep:
+        return rep_upper[:6], rep
+    return "SIN_ASIGNAR", "Sin asignar"
 
 
 # --- 1. INICIALIZAR SUPABASE ---
@@ -303,7 +348,7 @@ def guardar_presupuesto_cliente(
         cant_item = int(item.get("Cant.", 1) or 1)
         kg_unit = float(item.get("Kg Unit.", 0.0) or 0.0)
         kg_tot = float(item.get("Kg Totales", round(kg_unit * cant_item, 3)) or 0.0)
-        desc_str = str(item.get("Descripción", ""))
+        desc_str = str(item.get("Descuento", "0.0%"))
         mat_val = str(item.get("Material", "") or "")
         fmt_val = str(item.get("Formato", "") or "")
         color_val = str(item.get("Color / Variante", "") or extraer_color_variante(fmt_val, desc_str))
@@ -330,6 +375,9 @@ def guardar_presupuesto_cliente(
             }
         )
 
+    usuario_cod = (meta_doc.get("usuario_codigo") or "").strip().upper() or None
+    usuario_nom = (meta_doc.get("usuario_nombre") or "").strip() or None
+
     payload = {
         "cliente_rut": cliente_rut,
         "dolar_observado": float(dolar_valor),
@@ -337,16 +385,25 @@ def guardar_presupuesto_cliente(
         "comuna": (meta_doc.get("comuna") or "").strip() or None,
         "giro": (meta_doc.get("giro") or "").strip() or None,
         "ciudad": (meta_doc.get("ciudad") or "").strip() or None,
-        "rep_ventas": (meta_doc.get("rep_ventas") or "").strip() or None,
+        "rep_ventas": (meta_doc.get("rep_ventas") or "").strip() or usuario_nom,
         "observaciones": (meta_doc.get("observaciones") or "").strip() or None,
         "total_neto": round(total_neto, 2),
         "total_iva": total_iva,
         "total_final": total_final,
         "items": items_limpios,
         "venta_concretada": None,
+        "usuario_codigo": usuario_cod,
+        "usuario_nombre": usuario_nom,
     }
 
-    res = supabase.table("presupuestos").insert(payload).execute()
+    try:
+        res = supabase.table("presupuestos").insert(payload).execute()
+    except Exception:
+        # Compatibilidad si la tabla aún no tiene columnas usuario_codigo / usuario_nombre
+        payload.pop("usuario_codigo", None)
+        payload.pop("usuario_nombre", None)
+        res = supabase.table("presupuestos").insert(payload).execute()
+
     if res.data:
         return res.data[0]
     return None
@@ -869,10 +926,12 @@ def _render_tabla_historial_cliente(cliente_rut: str, prefijo_key: str):
     resumen_filas = []
     for c in cotizaciones:
         items_c = c.get("items") or []
+        _, nom_u = inferir_usuario_desde_presupuesto(c)
         resumen_filas.append(
             {
                 "PRES Nº": c.get("pres_nro"),
                 "Venta": _formatear_estado_venta(c.get("venta_concretada")),
+                "Usuario": nom_u,
                 "Fecha": c.get("fecha_emision", ""),
                 "Ítems": len(items_c),
                 "Dólar": float(c.get("dolar_observado") or 0.0),
@@ -937,6 +996,7 @@ def _render_tabla_historial_cliente(cliente_rut: str, prefijo_key: str):
         for it in (cot_sel.get("items") or [])
     ]
 
+    _, nom_guardado = inferir_usuario_desde_presupuesto(cot_sel)
     meta_guardada = {
         "pres_nro": pres_nro_sel,
         "fsc_nro": cot_sel.get("fsc_nro", ""),
@@ -944,7 +1004,7 @@ def _render_tabla_historial_cliente(cliente_rut: str, prefijo_key: str):
         "comuna": cot_sel.get("comuna", ""),
         "giro": cot_sel.get("giro", ""),
         "ciudad": cot_sel.get("ciudad", ""),
-        "rep_ventas": cot_sel.get("rep_ventas", ""),
+        "rep_ventas": cot_sel.get("rep_ventas") or nom_guardado,
         "observaciones": cot_sel.get("observaciones") or "Plazo de entrega por confirmar con la orden de compra",
     }
 
@@ -959,22 +1019,50 @@ def _render_tabla_historial_cliente(cliente_rut: str, prefijo_key: str):
 
 
 def _render_login_admin(key_form: str) -> bool:
-    """Solicita ADMIN_PASSWORD si la sesión protegida aún no está autenticada."""
+    """Solicita ADMIN_PASSWORD para el administrador GF (Gian-Franco Rossi)."""
     if st.session_state.admin_autenticado:
         return True
 
     with st.form(key_form):
         st.subheader("Ingreso con Credenciales de Administrador")
+        usuario_admin = st.text_input("Usuario Administrador", value=ADMIN_USER).strip().upper()
         pass_input = st.text_input("Contraseña de Administrador", type="password")
         if st.form_submit_button("Ingresar"):
-            if ADMIN_PASSWORD and pass_input == ADMIN_PASSWORD:
+            if usuario_admin != ADMIN_USER:
+                st.error(f"El usuario administrador es {ADMIN_USER} ({ADMIN_NAME}).")
+            elif ADMIN_PASSWORD and pass_input == ADMIN_PASSWORD:
                 st.session_state.admin_autenticado = True
-                st.success("Acceso concedido.")
+                st.session_state.usuario_cotizador = None
+                st.success(f"Acceso concedido ({ADMIN_USER} - {ADMIN_NAME}).")
                 st.rerun()
             elif not ADMIN_PASSWORD:
                 st.error("Configura ADMIN_PASSWORD en las variables de entorno antes de iniciar sesión.")
             else:
                 st.error("Contraseña incorrecta.")
+    return False
+
+
+def _render_login_cotizador(key_form: str) -> bool:
+    """Permite ingresar como MR (Mauricio Rossi), JC (Julio Cortes) o GF (Gian-Franco Rossi)."""
+    if st.session_state.usuario_cotizador or st.session_state.admin_autenticado:
+        return True
+
+    with st.form(key_form):
+        st.subheader("Ingreso al Cotizador")
+        st.caption("Usuarios autorizados: MR (Mauricio Rossi), JC (Julio Cortes) o GF (Gian-Franco Rossi).")
+        usuario_in = st.text_input("Usuario (MR / JC / GF)").strip().upper()
+        clave_in = st.text_input("Clave de acceso", type="password")
+        if st.form_submit_button("Ingresar al Cotizador"):
+            if usuario_in in USUARIOS_COTIZADOR and clave_in == USUARIOS_COTIZADOR[usuario_in]["clave"]:
+                st.session_state.usuario_cotizador = usuario_in
+                st.success(f"Sesión iniciada como {usuario_in} - {USUARIOS_COTIZADOR[usuario_in]['nombre']}.")
+                st.rerun()
+            elif usuario_in == ADMIN_USER and ADMIN_PASSWORD and clave_in == ADMIN_PASSWORD:
+                st.session_state.admin_autenticado = True
+                st.success(f"Sesión iniciada como {ADMIN_USER} - {ADMIN_NAME}.")
+                st.rerun()
+            else:
+                st.error("Usuario o clave incorrectos.")
     return False
 
 
@@ -987,6 +1075,8 @@ if "carrito" not in st.session_state:
     st.session_state.carrito = []
 if "admin_autenticado" not in st.session_state:
     st.session_state.admin_autenticado = False
+if "usuario_cotizador" not in st.session_state:
+    st.session_state.usuario_cotizador = None
 if "mostrar_vista_pdf" not in st.session_state:
     st.session_state.mostrar_vista_pdf = False
 if "presupuesto_emitido" not in st.session_state:
@@ -1009,34 +1099,56 @@ def cerrar_sesion_cliente():
     st.rerun()
 
 
+def cerrar_sesion_usuario():
+    st.session_state.admin_autenticado = False
+    st.session_state.usuario_cotizador = None
+    st.session_state.cliente_actual = None
+    st.session_state.cliente_en_bd = False
+    st.session_state.carrito = []
+    st.session_state.mostrar_vista_pdf = False
+    st.session_state.presupuesto_emitido = None
+    st.rerun()
+
+
 def limpiar_texto_filtro(texto: str) -> str:
     return texto.replace(",", " ").strip()
 
 
 # --- 7. BARRA LATERAL (NAVEGACIÓN) ---
 st.sidebar.title("📌 Menú Principal")
-opcion_menu = st.sidebar.radio(
-    "Selecciona una opción:",
-    ["🧮 Cotizador", "📊 Estadistica", "🔑 Panel Administrador"],
-)
+
+if st.session_state.admin_autenticado:
+    opciones_menu = ["🧮 Cotizador", "📊 Estadistica", "🔑 Panel Administrador"]
+    st.sidebar.caption(f"Rol: **Administrador ({ADMIN_USER} - {ADMIN_NAME})**")
+elif st.session_state.usuario_cotizador:
+    opciones_menu = ["🧮 Cotizador"]
+    u_cod = st.session_state.usuario_cotizador
+    st.sidebar.caption(f"Usuario: **{u_cod} - {USUARIOS_COTIZADOR[u_cod]['nombre']}**")
+else:
+    opciones_menu = ["🧮 Cotizador", "📊 Estadistica", "🔑 Panel Administrador"]
+
+opcion_menu = st.sidebar.radio("Selecciona una opción:", opciones_menu)
 dolar = obtener_dolar_observado()
 st.sidebar.metric("💵 Dólar Observado (BD)", f"${dolar:,.2f} CLP")
-if st.session_state.admin_autenticado:
-    st.sidebar.button(
-        "🔒 Cerrar Sesión",
-        on_click=lambda: st.session_state.update({"admin_autenticado": False}),
-    )
+
+if st.session_state.admin_autenticado or st.session_state.usuario_cotizador:
+    st.sidebar.button("🔒 Cerrar Sesión", on_click=cerrar_sesion_usuario)
 
 
 # =====================================================================
-# OPCIÓN 1: COTIZADOR (VENDEDOR)
+# OPCIÓN 1: COTIZADOR (VENDEDOR MR / JC / GF)
 # =====================================================================
 if opcion_menu == "🧮 Cotizador":
     st.title("⚙️ Sistema de Cotización y Gestión")
 
+    if not _render_login_cotizador("form_login_cotizador"):
+        st.stop()
+
     if not ESTRUCTURA_MATERIALES:
         st.warning("No se encontraron materiales en la base de datos. Asegúrate de haber ejecutado el script SQL en Supabase.")
         st.stop()
+
+    usuario_cod_activo, usuario_nom_activo = obtener_info_usuario_actual()
 
     # --- PANTALLA A: BÚSQUEDA / SELECCIÓN DE CLIENTE ---
     if st.session_state.cliente_actual is None:
@@ -1122,7 +1234,10 @@ if opcion_menu == "🧮 Cotizador":
     # --- PANTALLA C: COTIZADOR Y CARRITO ---
     else:
         cli = st.session_state.cliente_actual
-        st.info(f"👤 **Cliente Activo:** {cli['razon_social']} (RUT: {cli['rut']}) - {cli['correo']}")
+        st.info(
+            f"👤 **Cliente Activo:** {cli['razon_social']} (RUT: {cli['rut']}) - {cli['correo']} | "
+            f"**Cotizador:** {usuario_cod_activo} - {usuario_nom_activo}"
+        )
         if st.button("Cambiar Cliente"):
             cerrar_sesion_cliente()
 
@@ -1316,7 +1431,7 @@ if opcion_menu == "🧮 Cotizador":
             m4, m5, m6 = st.columns(3)
             giro_doc = m4.text_input("Giro", value="")
             ciudad_doc = m5.text_input("Ciudad", value="Santiago")
-            rep_ventas_doc = m6.text_input("Rep Ventas", value="")
+            rep_ventas_doc = m6.text_input("Rep Ventas", value=usuario_nom_activo)
 
             obs_doc = st.text_input(
                 "Observaciones",
@@ -1336,8 +1451,10 @@ if opcion_menu == "🧮 Cotizador":
                     "comuna": comuna_doc,
                     "giro": giro_doc,
                     "ciudad": ciudad_doc,
-                    "rep_ventas": rep_ventas_doc,
+                    "rep_ventas": rep_ventas_doc or usuario_nom_activo,
                     "observaciones": obs_doc,
+                    "usuario_codigo": usuario_cod_activo,
+                    "usuario_nombre": usuario_nom_activo,
                 }
                 try:
                     registro = guardar_presupuesto_cliente(
@@ -1350,7 +1467,8 @@ if opcion_menu == "🧮 Cotizador":
                         st.session_state.presupuesto_emitido = registro
                         st.session_state.mostrar_vista_pdf = True
                         st.success(
-                            f"✅ Cotización guardada en el RUT **{cli['rut']}** con **PRES Nº {registro.get('pres_nro')}**."
+                            f"✅ Cotización guardada en el RUT **{cli['rut']}** con **PRES Nº {registro.get('pres_nro')}** "
+                            f"a nombre de **{usuario_nom_activo} ({usuario_cod_activo})**."
                         )
                     else:
                         st.error("No se pudo obtener el número correlativo al guardar la cotización.")
@@ -1366,7 +1484,7 @@ if opcion_menu == "🧮 Cotizador":
                     "comuna": comuna_doc,
                     "giro": giro_doc,
                     "ciudad": ciudad_doc,
-                    "rep_ventas": rep_ventas_doc,
+                    "rep_ventas": rep_ventas_doc or usuario_nom_activo,
                     "observaciones": obs_doc,
                 }
 
@@ -1408,13 +1526,28 @@ elif opcion_menu == "📊 Estadistica":
         if not presupuestos:
             st.info("Aún no hay cotizaciones registradas en la base de datos para mostrar estadísticas.")
         else:
+            # Enriquecer cada presupuesto con código y nombre de usuario
+            mapa_usuarios_pres = {}
+            opciones_usuario_filtro = {"Todos": None}
+            for p in presupuestos:
+                u_cod, u_nom = inferir_usuario_desde_presupuesto(p)
+                etiqueta_u = f"{u_cod} - {u_nom}" if u_cod not in ("SIN_ASIGNAR", "OTRO") else u_nom
+                mapa_usuarios_pres[int(p.get("pres_nro"))] = (u_cod, u_nom, etiqueta_u)
+                opciones_usuario_filtro[etiqueta_u] = etiqueta_u
+
+            # Asegurar que MR, JC y GF estén disponibles en el filtro aunque aún no tengan cotizaciones
+            for cod_base, nom_base in NOMBRES_USUARIOS.items():
+                etq = f"{cod_base} - {nom_base}"
+                opciones_usuario_filtro.setdefault(etq, etq)
+
             filas_items = []
             for p in presupuestos:
                 rut_p = p.get("cliente_rut", "")
                 nombre_p = mapa_clientes.get(rut_p, rut_p)
                 estado_txt = _formatear_estado_venta(p.get("venta_concretada"))
                 fecha_p = str(p.get("fecha_emision", ""))
-                pres_nro_p = p.get("pres_nro")
+                pres_nro_p = int(p.get("pres_nro"))
+                _, _, etiqueta_u = mapa_usuarios_pres[pres_nro_p]
 
                 for it in (p.get("items") or []):
                     desc_it = str(it.get("descripcion", ""))
@@ -1441,6 +1574,7 @@ elif opcion_menu == "📊 Estadistica":
                         {
                             "PRES Nº": pres_nro_p,
                             "Fecha": fecha_p,
+                            "Usuario": etiqueta_u,
                             "RUT": rut_p,
                             "Cliente": nombre_p,
                             "Venta": estado_txt,
@@ -1457,42 +1591,74 @@ elif opcion_menu == "📊 Estadistica":
                     )
 
             df_items_all = pd.DataFrame(filas_items)
-            total_kg_global = float(df_items_all["Kilos"].sum()) if not df_items_all.empty else 0.0
-            kg_vendidos_global = (
-                float(df_items_all[df_items_all["Venta"] == "✅ Sí"]["Kilos"].sum())
-                if not df_items_all.empty
-                else 0.0
+
+            # --- ANALÍTICA POR USUARIO (GLOBAL) ---
+            st.subheader("👤 Analítica por Usuario")
+            filas_user = []
+            for p in presupuestos:
+                pres_nro_p = int(p.get("pres_nro"))
+                _, _, etiqueta_u = mapa_usuarios_pres[pres_nro_p]
+                total_p = float(p.get("total_final") or 0.0)
+                estado_p = p.get("venta_concretada")
+                kg_p = sum(
+                    estimar_kg_desde_item_antiguo(it)
+                    for it in (p.get("items") or [])
+                )
+                filas_user.append(
+                    {
+                        "Usuario": etiqueta_u,
+                        "Cotizaciones": 1,
+                        "Ventas (✅)": 1 if estado_p is True else 0,
+                        "Rechazadas (❌)": 1 if estado_p is False else 0,
+                        "Pendientes (⏳)": 1 if estado_p is None else 0,
+                        "Kilos": kg_p,
+                        "Total Cotizado (CLP)": total_p,
+                        "Total Vendido (CLP)": total_p if estado_p is True else 0.0,
+                    }
+                )
+
+            df_user_stats = (
+                pd.DataFrame(filas_user)
+                .groupby("Usuario", as_index=False)
+                .sum(numeric_only=True)
+                .sort_values("Total Cotizado (CLP)", ascending=False)
+            )
+            cerradas_u = df_user_stats["Ventas (✅)"] + df_user_stats["Rechazadas (❌)"]
+            df_user_stats["Tasa Cierre (%)"] = df_user_stats.apply(
+                lambda r: (r["Ventas (✅)"] / (r["Ventas (✅)"] + r["Rechazadas (❌)"]) * 100.0)
+                if (r["Ventas (✅)"] + r["Rechazadas (❌)"]) > 0
+                else 0.0,
+                axis=1,
             )
 
-            total_cotizado = sum(float(p.get("total_final") or 0.0) for p in presupuestos)
-            ventas_ok = [p for p in presupuestos if p.get("venta_concretada") is True]
-            ventas_no = [p for p in presupuestos if p.get("venta_concretada") is False]
-            ventas_pend = [p for p in presupuestos if p.get("venta_concretada") is None]
-
-            monto_vendido = sum(float(p.get("total_final") or 0.0) for p in ventas_ok)
-            monto_no_concretado = sum(float(p.get("total_final") or 0.0) for p in ventas_no)
-            monto_pendiente = sum(float(p.get("total_final") or 0.0) for p in ventas_pend)
-
-            cerradas_total = len(ventas_ok) + len(ventas_no)
-            tasa_cierre = (len(ventas_ok) / cerradas_total * 100.0) if cerradas_total > 0 else 0.0
-
-            k1, k2, k3, k4, k5 = st.columns(5)
-            k1.metric("Total Cotizado", f"${total_cotizado:,.0f}", f"{len(presupuestos)} cotizaciones")
-            k2.metric("Ventas Concretadas (✅)", f"${monto_vendido:,.0f}", f"{len(ventas_ok)} ventas")
-            k3.metric("Canceladas (❌) / Pend. (⏳)", f"${monto_no_concretado:,.0f}", f"Pend: ${monto_pendiente:,.0f}")
-            k4.metric("Total Kilos Cotizados", f"{total_kg_global:,.2f} kg", f"Vendidos: {kg_vendidos_global:,.2f} kg")
-            k5.metric("Tasa de Cierre", f"{tasa_cierre:.1f}%", f"{len(ventas_ok)}/{cerradas_total} cerradas")
+            col_u1, col_u2 = st.columns([1.2, 1.8])
+            with col_u1:
+                st.bar_chart(df_user_stats.set_index("Usuario")["Total Cotizado (CLP)"])
+            with col_u2:
+                st.dataframe(
+                    df_user_stats.style.format(
+                        {
+                            "Kilos": "{:,.2f} kg",
+                            "Total Cotizado (CLP)": "${:,.0f}",
+                            "Total Vendido (CLP)": "${:,.0f}",
+                            "Tasa Cierre (%)": "{:.1f}%",
+                        }
+                    ),
+                    use_container_width=True,
+                    hide_index=True,
+                )
 
             st.markdown("---")
-            col_f1, col_f2, col_f3, col_f4, col_f5 = st.columns(5)
-            filtro_estado = col_f1.selectbox(
+            col_f1, col_f2, col_f3, col_f4, col_f5, col_f6 = st.columns(6)
+            filtro_usuario = col_f1.selectbox("Usuario", list(opciones_usuario_filtro.keys()))
+            filtro_estado = col_f2.selectbox(
                 "Estado de Venta",
                 ["Todos", "✅ Sí", "❌ No", "⏳ Pendiente"],
             )
             opciones_mat_stats = ["Todos"] + (
                 sorted(df_items_all["Material"].unique().tolist()) if not df_items_all.empty else []
             )
-            filtro_mat_stats = col_f2.selectbox("Material", opciones_mat_stats)
+            filtro_mat_stats = col_f3.selectbox("Material", opciones_mat_stats)
 
             df_fmt_base = (
                 df_items_all if filtro_mat_stats == "Todos" else df_items_all[df_items_all["Material"] == filtro_mat_stats]
@@ -1500,7 +1666,7 @@ elif opcion_menu == "📊 Estadistica":
             opciones_fmt_stats = ["Todos"] + (
                 sorted(df_fmt_base["Formato"].unique().tolist()) if not df_fmt_base.empty else []
             )
-            filtro_fmt_stats = col_f3.selectbox("Formato", opciones_fmt_stats)
+            filtro_fmt_stats = col_f4.selectbox("Formato", opciones_fmt_stats)
 
             df_dim_base = (
                 df_fmt_base if filtro_fmt_stats == "Todos" else df_fmt_base[df_fmt_base["Formato"] == filtro_fmt_stats]
@@ -1508,7 +1674,7 @@ elif opcion_menu == "📊 Estadistica":
             opciones_color_stats = ["Todos"] + (
                 sorted(df_dim_base["Color / Variante"].unique().tolist()) if not df_dim_base.empty else []
             )
-            filtro_color_stats = col_f4.selectbox("Color / Variante", opciones_color_stats)
+            filtro_color_stats = col_f5.selectbox("Color / Variante", opciones_color_stats)
 
             fmt_upper = filtro_fmt_stats.upper()
             if "BARRA" in fmt_upper:
@@ -1521,12 +1687,14 @@ elif opcion_menu == "📊 Estadistica":
             opciones_esp_diam = ["Todos"] + (
                 sorted(df_dim_base["Espesor / Diámetro"].unique().tolist()) if not df_dim_base.empty else []
             )
-            filtro_esp_diam = col_f5.selectbox(label_dim, opciones_esp_diam)
+            filtro_esp_diam = col_f6.selectbox(label_dim, opciones_esp_diam)
 
             filtro_cliente = st.text_input("Filtrar por RUT o Razón Social", value="")
 
             df_items_filt = df_items_all.copy()
             if not df_items_filt.empty:
+                if filtro_usuario != "Todos":
+                    df_items_filt = df_items_filt[df_items_filt["Usuario"] == filtro_usuario]
                 if filtro_estado != "Todos":
                     df_items_filt = df_items_filt[df_items_filt["Venta"] == filtro_estado]
                 if filtro_mat_stats != "Todos":
@@ -1546,9 +1714,13 @@ elif opcion_menu == "📊 Estadistica":
 
             presupuestos_filtrados = []
             for p in presupuestos:
+                pres_nro_p = int(p.get("pres_nro"))
+                _, _, etiqueta_u = mapa_usuarios_pres[pres_nro_p]
                 rut_p = p.get("cliente_rut", "")
                 nombre_p = mapa_clientes.get(rut_p, rut_p)
                 estado_txt = _formatear_estado_venta(p.get("venta_concretada"))
+                if filtro_usuario != "Todos" and etiqueta_u != filtro_usuario:
+                    continue
                 if filtro_estado != "Todos" and estado_txt != filtro_estado:
                     continue
                 if filtro_cliente.strip():
@@ -1556,6 +1728,32 @@ elif opcion_menu == "📊 Estadistica":
                     if q not in rut_p.lower() and q not in nombre_p.lower():
                         continue
                 presupuestos_filtrados.append(p)
+
+            total_kg_global = float(df_items_filt["Kilos"].sum()) if not df_items_filt.empty else 0.0
+            kg_vendidos_global = (
+                float(df_items_filt[df_items_filt["Venta"] == "✅ Sí"]["Kilos"].sum())
+                if not df_items_filt.empty
+                else 0.0
+            )
+
+            total_cotizado = sum(float(p.get("total_final") or 0.0) for p in presupuestos_filtrados)
+            ventas_ok = [p for p in presupuestos_filtrados if p.get("venta_concretada") is True]
+            ventas_no = [p for p in presupuestos_filtrados if p.get("venta_concretada") is False]
+            ventas_pend = [p for p in presupuestos_filtrados if p.get("venta_concretada") is None]
+
+            monto_vendido = sum(float(p.get("total_final") or 0.0) for p in ventas_ok)
+            monto_no_concretado = sum(float(p.get("total_final") or 0.0) for p in ventas_no)
+            monto_pendiente = sum(float(p.get("total_final") or 0.0) for p in ventas_pend)
+
+            cerradas_total = len(ventas_ok) + len(ventas_no)
+            tasa_cierre = (len(ventas_ok) / cerradas_total * 100.0) if cerradas_total > 0 else 0.0
+
+            k1, k2, k3, k4, k5 = st.columns(5)
+            k1.metric("Total Cotizado", f"${total_cotizado:,.0f}", f"{len(presupuestos_filtrados)} cotizaciones")
+            k2.metric("Ventas Concretadas (✅)", f"${monto_vendido:,.0f}", f"{len(ventas_ok)} ventas")
+            k3.metric("Canceladas (❌) / Pend. (⏳)", f"${monto_no_concretado:,.0f}", f"Pend: ${monto_pendiente:,.0f}")
+            k4.metric("Total Kilos Cotizados", f"{total_kg_global:,.2f} kg", f"Vendidos: {kg_vendidos_global:,.2f} kg")
+            k5.metric("Tasa de Cierre", f"{tasa_cierre:.1f}%", f"{len(ventas_ok)}/{cerradas_total} cerradas")
 
             if df_items_filt.empty:
                 st.warning("No hay registros que coincidan con los filtros seleccionados.")
@@ -1670,6 +1868,7 @@ elif opcion_menu == "📊 Estadistica":
                         [
                             "PRES Nº",
                             "Fecha",
+                            "Usuario",
                             "RUT",
                             "Cliente",
                             "Venta",
@@ -1700,6 +1899,7 @@ elif opcion_menu == "📊 Estadistica":
                 with st.container(height=420):
                     for p in presupuestos_filtrados:
                         pres_nro_stats = int(p.get("pres_nro"))
+                        _, _, etiqueta_u = mapa_usuarios_pres[pres_nro_stats]
                         rut_p = p.get("cliente_rut", "")
                         nombre_p = mapa_clientes.get(rut_p, rut_p)
                         estado_actual = p.get("venta_concretada")
@@ -1709,7 +1909,7 @@ elif opcion_menu == "📊 Estadistica":
 
                         col_info, col_ok, col_no, col_pend, col_del = st.columns([4.9, 0.7, 0.7, 0.7, 0.7])
                         col_info.markdown(
-                            f"**PRES Nº {pres_nro_stats}** · {estado_txt} · {nombre_p} ({rut_p}) · "
+                            f"**PRES Nº {pres_nro_stats}** · {estado_txt} · **{etiqueta_u}** · {nombre_p} ({rut_p}) · "
                             f"{fecha_p} · **${total_p:,.0f}**"
                         )
 
@@ -1779,7 +1979,7 @@ elif opcion_menu == "📊 Estadistica":
 
 
 # =====================================================================
-# OPCIÓN 3: PANEL DE ADMINISTRADOR (EXCLUSIVO)
+# OPCIÓN 3: PANEL DE ADMINISTRADOR (EXCLUSIVO GF)
 # =====================================================================
 elif opcion_menu == "🔑 Panel Administrador":
     st.title("🔑 Panel de Administración y Configuración")
