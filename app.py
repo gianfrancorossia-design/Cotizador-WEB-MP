@@ -539,6 +539,12 @@ def generar_html_cotizacion(
     giro_str = esc(meta_doc.get("giro", ""))
     ciudad_str = esc(meta_doc.get("ciudad", ""))
     rep_ventas_str = esc(meta_doc.get("rep_ventas", ""))
+    vendedor_str = esc(
+        meta_doc.get("vendedor")
+        or meta_doc.get("usuario_nombre")
+        or meta_doc.get("rep_ventas")
+        or ""
+    )
     obs_str = esc(
         meta_doc.get(
             "observaciones",
@@ -853,7 +859,7 @@ def generar_html_cotizacion(
       </section>
 
       <!-- 7. PIE DE PÁGINA - APROBACIÓN DEL CLIENTE -->
-      <footer class="flex justify-start">
+      <footer class="flex flex-col items-start gap-1.5">
         <div class="w-[330px] box-border-thick flex flex-col">
           <div class="px-3.5 py-2.5 space-y-2 text-[11px]">
             <div class="flex items-baseline">
@@ -880,6 +886,9 @@ def generar_html_cotizacion(
           <div class="bg-black text-white text-center font-bold text-[10.5px] py-1 tracking-wider uppercase border-top-thick">
             APROBACION DEL CLIENTE
           </div>
+        </div>
+        <div class="text-[10.5px] font-semibold text-black">
+          Vendedor: {vendedor_str or "&nbsp;"}
         </div>
       </footer>
 
@@ -1005,6 +1014,8 @@ def _render_tabla_historial_cliente(cliente_rut: str, prefijo_key: str):
         "giro": cot_sel.get("giro", ""),
         "ciudad": cot_sel.get("ciudad", ""),
         "rep_ventas": cot_sel.get("rep_ventas") or nom_guardado,
+        "vendedor": nom_guardado,
+        "usuario_nombre": nom_guardado,
         "observaciones": cot_sel.get("observaciones") or "Plazo de entrega por confirmar con la orden de compra",
     }
 
@@ -1485,6 +1496,8 @@ if opcion_menu == "🧮 Cotizador":
                     "giro": giro_doc,
                     "ciudad": ciudad_doc,
                     "rep_ventas": rep_ventas_doc or usuario_nom_activo,
+                    "vendedor": usuario_nom_activo,
+                    "usuario_nombre": usuario_nom_activo,
                     "observaciones": obs_doc,
                 }
 
@@ -1526,7 +1539,6 @@ elif opcion_menu == "📊 Estadistica":
         if not presupuestos:
             st.info("Aún no hay cotizaciones registradas en la base de datos para mostrar estadísticas.")
         else:
-            # Enriquecer cada presupuesto con código y nombre de usuario
             mapa_usuarios_pres = {}
             opciones_usuario_filtro = {"Todos": None}
             for p in presupuestos:
@@ -1535,7 +1547,6 @@ elif opcion_menu == "📊 Estadistica":
                 mapa_usuarios_pres[int(p.get("pres_nro"))] = (u_cod, u_nom, etiqueta_u)
                 opciones_usuario_filtro[etiqueta_u] = etiqueta_u
 
-            # Asegurar que MR, JC y GF estén disponibles en el filtro aunque aún no tengan cotizaciones
             for cod_base, nom_base in NOMBRES_USUARIOS.items():
                 etq = f"{cod_base} - {nom_base}"
                 opciones_usuario_filtro.setdefault(etq, etq)
@@ -1623,7 +1634,6 @@ elif opcion_menu == "📊 Estadistica":
                 .sum(numeric_only=True)
                 .sort_values("Total Cotizado (CLP)", ascending=False)
             )
-            cerradas_u = df_user_stats["Ventas (✅)"] + df_user_stats["Rechazadas (❌)"]
             df_user_stats["Tasa Cierre (%)"] = df_user_stats.apply(
                 lambda r: (r["Ventas (✅)"] / (r["Ventas (✅)"] + r["Rechazadas (❌)"]) * 100.0)
                 if (r["Ventas (✅)"] + r["Rechazadas (❌)"]) > 0
