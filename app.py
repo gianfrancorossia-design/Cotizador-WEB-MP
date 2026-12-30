@@ -393,6 +393,21 @@ def actualizar_estado_venta(pres_nro: int, vendida: bool | None) -> bool:
         return False
 
 
+def eliminar_presupuesto(pres_nro: int) -> bool:
+    """Elimina permanentemente un presupuesto de Supabase (y de todas las estadísticas)."""
+    try:
+        res = (
+            supabase.table("presupuestos")
+            .delete()
+            .eq("pres_nro", pres_nro)
+            .execute()
+        )
+        return bool(res.data)
+    except Exception as e:
+        st.error(f"Error al eliminar el PRES Nº {pres_nro}: {e}")
+        return False
+
+
 def _formatear_estado_venta(valor) -> str:
     if valor is True:
         return "✅ Sí"
@@ -976,6 +991,8 @@ if "mostrar_vista_pdf" not in st.session_state:
     st.session_state.mostrar_vista_pdf = False
 if "presupuesto_emitido" not in st.session_state:
     st.session_state.presupuesto_emitido = None
+if "confirmar_eliminar_pres" not in st.session_state:
+    st.session_state.confirmar_eliminar_pres = None
 
 
 def cliente_completo(cli):
@@ -1677,8 +1694,8 @@ elif opcion_menu == "📊 Estadistica":
 
             if presupuestos_filtrados:
                 st.markdown("---")
-                st.markdown("#### 🎯 Estado de Venta por Cotización (✓ Aceptar / ✕ Rechazar)")
-                st.caption("Cada cotización tiene sus casillas de acción al costado para actualizar su estado en Supabase.")
+                st.markdown("#### 🎯 Estado de Venta por Cotización (✓ Aceptar / ✕ Rechazar / 🗑️ Eliminar)")
+                st.caption("Cada cotización tiene sus acciones al costado. Al eliminarla se borra de Supabase y de todas las estadísticas.")
 
                 with st.container(height=420):
                     for p in presupuestos_filtrados:
@@ -1690,7 +1707,7 @@ elif opcion_menu == "📊 Estadistica":
                         fecha_p = p.get("fecha_emision", "")
                         total_p = float(p.get("total_final") or 0.0)
 
-                        col_info, col_ok, col_no, col_pend = st.columns([5.6, 0.7, 0.7, 0.7])
+                        col_info, col_ok, col_no, col_pend, col_del = st.columns([4.9, 0.7, 0.7, 0.7, 0.7])
                         col_info.markdown(
                             f"**PRES Nº {pres_nro_stats}** · {estado_txt} · {nombre_p} ({rut_p}) · "
                             f"{fecha_p} · **${total_p:,.0f}**"
@@ -1726,6 +1743,38 @@ elif opcion_menu == "📊 Estadistica":
                         ):
                             if actualizar_estado_venta(pres_nro_stats, None):
                                 st.toast(f"⏳ PRES Nº {pres_nro_stats} dejado como pendiente.")
+                                st.rerun()
+
+                        if col_del.button(
+                            "🗑️",
+                            key=f"stats_row_del_{pres_nro_stats}",
+                            help="Eliminar cotización definitivamente",
+                            use_container_width=True,
+                        ):
+                            st.session_state.confirmar_eliminar_pres = pres_nro_stats
+                            st.rerun()
+
+                        if st.session_state.confirmar_eliminar_pres == pres_nro_stats:
+                            c_warn, c_si, c_cancel = st.columns([5.6, 1.05, 1.05])
+                            c_warn.warning(
+                                f"¿Eliminar definitivamente **PRES Nº {pres_nro_stats}**? Esta acción no se puede deshacer."
+                            )
+                            if c_si.button(
+                                "Sí, eliminar",
+                                key=f"stats_confirm_del_{pres_nro_stats}",
+                                type="primary",
+                                use_container_width=True,
+                            ):
+                                if eliminar_presupuesto(pres_nro_stats):
+                                    st.session_state.confirmar_eliminar_pres = None
+                                    st.toast(f"🗑️ PRES Nº {pres_nro_stats} eliminado completamente.")
+                                    st.rerun()
+                            if c_cancel.button(
+                                "Cancelar",
+                                key=f"stats_cancel_del_{pres_nro_stats}",
+                                use_container_width=True,
+                            ):
+                                st.session_state.confirmar_eliminar_pres = None
                                 st.rerun()
 
 
